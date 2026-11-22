@@ -1,0 +1,16 @@
+# Textbooks (PDFs) — not uploaded to GitHub
+raw_data/
+
+# Script output
+exercises/
+
+# Python
+__pycache__/
+*.pyc
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Editors / system
+.vscode/
+.DS_Store
