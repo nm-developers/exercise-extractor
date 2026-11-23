@@ -1,0 +1,2 @@
+[console_scripts]
+extract-exercises = extractor.__main__:main

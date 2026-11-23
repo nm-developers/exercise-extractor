@@ -1,0 +1,21 @@
+"""Data structures shared by the whole package."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Exercise:
+    number: int
+    text: str                                          # the question itself
+    choices: dict[str, str] = field(default_factory=dict)  # {"A": "...", "B": "..."} for multiple choice
+    context: str = ""                                  # shared text, e.g. "Questions 5 and 6 refer to..."
+    part: str = ""                                     # e.g. "Section I: Multiple Choice"
+    page: int = 0                                      # page where the exercise starts
+
+
+@dataclass
+class Section:
+    title: str                                         # e.g. "Chapter 3 Review Questions"
+    start_page: int                                    # 1-based, inclusive
+    end_page: int                                      # 1-based, inclusive
+    exercises: list[Exercise] = field(default_factory=list)

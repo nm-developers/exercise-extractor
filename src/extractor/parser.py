@@ -1,0 +1,184 @@
+"""Steps 2–4: turn the raw text of a section into individual exercises.
+
+Works on plain text only (no PDF code here), so it is easy to test.
+"""
+
+import re
+
+from extractor.models import Exercise
+
+# "12. Some question..." or just "12." at the start of a line.
+EXERCISE_START = re.compile(r"^(\d{1,3})\.\s*(.*)$")
+
+# "(A) answer" at the start of a line (multiple-choice option).
+CHOICE_START = re.compile(r"^\(([A-E])\)\s*(.*)$")
+
+# "(a) ..." at the start of a line (sub-part of a free-response question).
+SUBPART_START = re.compile(r"^\([a-z]\)")
+
+# Part headings: "Section I", "SECTION II", "Section I: Multiple Choice" (but not long sentences).
+PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v)\s*(?::.*)?$", re.IGNORECASE)
+
+# Shared text for several questions: "Questions 5 and 6 refer to the following material."
+SHARED_CONTEXT = re.compile(r"^questions?\s+(\d+)\s*(?:and|-|–|through|to)\s*(\d+)\s+refer", re.IGNORECASE)
+
+# Lines that are never part of an exercise.
+NOISE = re.compile(
+    r"^(click here to download|solutions can be found|stop$|end of section|go on to the next page)",
+    re.IGNORECASE,
+)
+
+ROMAN = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"]
+
+
+class _State:
+    """Everything the parser needs to remember while reading line by line."""
+
+    def __init__(self):
+        self.exercises: list[Exercise] = []
+        self.part_index: list[int] = []        # part of each finished exercise (parallel list)
+        self.parts: list[tuple[str, str]] = [] # (roman numeral, heading text)
+        self.current: Exercise | None = None
+        self.current_choice: str | None = None
+        self.in_subpart = False                # inside "(a)", "(b)"... of the current exercise
+        self.sub_counter = 0                   # last numbered sub-item inside that sub-part
+        self.context_lines: list[str] = []
+        self.context_range: tuple[int, int] | None = None
+        self.collecting_context = False
+
+    @property
+    def part_id(self) -> int:
+        return len(self.parts) - 1
+
+    def finish_current(self):
+        if self.current is not None:
+            self.current.text = _clean(self.current.text)
+            self.current.choices = {k: _clean(v) for k, v in self.current.choices.items()}
+            self.exercises.append(self.current)
+            self.part_index.append(self.part_id)
+        self.current, self.current_choice = None, None
+        self.in_subpart, self.sub_counter = False, 0
+
+    def expected_number(self) -> int:
+        if self.current is not None:
+            return self.current.number + 1
+        previous = [e.number for e, p in zip(self.exercises, self.part_index) if p == self.part_id]
+        return previous[-1] + 1 if previous else 1
+
+
+def parse_section(pages: list[tuple[int, str]]) -> list[Exercise]:
+    """Split the pages of one exercise section into Exercise objects."""
+    s = _State()
+
+    for page_number, text in pages:
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if line and not NOISE.match(line):
+                _handle_line(s, line, page_number)
+
+    s.finish_current()
+    return _resolve_parts(s)
+
+
+def _handle_line(s: _State, line: str, page_number: int) -> None:
+    # 1. New part ("Section I: Multiple Choice") -> numbering restarts.
+    if m := PART_HEADING.match(line):
+        s.finish_current()
+        s.collecting_context = False
+        s.parts.append((m.group(1).lower(), line))
+        return
+
+    # 2. Start of a shared-context block ("Questions 5 and 6 refer to...").
+    if m := SHARED_CONTEXT.match(line):
+        s.finish_current()
+        s.context_range = (int(m.group(1)), int(m.group(2)))
+        s.context_lines = [line]
+        s.collecting_context = True
+        return
+
+    # 3. A numbered line: either a sub-item (i, ii, iii written as 1, 2, 3) or a new exercise.
+    if m := EXERCISE_START.match(line):
+        number, rest = int(m.group(1)), m.group(2)
+        is_subitem = s.current is not None and s.in_subpart and rest and number == s.sub_counter + 1
+        if is_subitem:
+            s.sub_counter = number
+            s.current.text += f"\n{ROMAN[number - 1] if number <= len(ROMAN) else number}. {rest}"
+            return
+        if number == s.expected_number():
+            s.finish_current()
+            s.collecting_context = False
+            context = ""
+            if s.context_range and s.context_range[0] <= number <= s.context_range[1]:
+                context = _clean(" ".join(s.context_lines))
+            part = s.parts[s.part_id][1] if s.parts else ""
+            s.current = Exercise(number=number, text=rest, part=part, page=page_number, context=context)
+            return
+
+    # 4. Lines of a shared-context block.
+    if s.collecting_context:
+        s.context_lines.append(line)
+        return
+
+    # 5. Text before the first exercise (instructions, headings...).
+    if s.current is None:
+        return
+
+    # 6. Content of the current exercise.
+    if m := CHOICE_START.match(line):
+        s.current_choice = m.group(1)
+        s.current.choices[s.current_choice] = m.group(2)
+    elif s.current_choice:
+        s.current.choices[s.current_choice] += " " + line
+    else:
+        if SUBPART_START.match(line):
+            s.in_subpart, s.sub_counter = True, 0
+        s.current.text += "\n" + line
+
+
+def _resolve_parts(s: _State) -> list[Exercise]:
+    """If the same part heading appears several times in a row (e.g. "SECTION I" on the
+    instructions page and again before the questions), keep only the exercises found after
+    the LAST one — the earlier "exercises" were numbered instructions.
+    Also give every exercise the most descriptive heading of its part."""
+    if not s.parts:
+        return s.exercises
+
+    # Group consecutive headings with the same numeral.
+    group_of: list[int] = []
+    group_names: list[str] = []
+    for i, (roman, name) in enumerate(s.parts):
+        if i > 0 and roman == s.parts[i - 1][0]:
+            group_of.append(group_of[-1])
+            if len(name) > len(group_names[-1]):
+                group_names[-1] = name
+        else:
+            group_of.append(len(group_names))
+            group_names.append(name)
+
+    last_heading_of_group = {}
+    for i, g in enumerate(group_of):
+        last_heading_of_group[g] = i
+
+    result = []
+    for exercise, p in zip(s.exercises, s.part_index):
+        if p == -1:
+            result.append(exercise)  # exercises before any heading
+            continue
+        g = group_of[p]
+        if p == last_heading_of_group[g]:
+            exercise.part = group_names[g]
+            result.append(exercise)
+    return result
+
+
+def _clean(text: str) -> str:
+    """Join lines broken by the PDF layout, but keep sub-parts like (a), (b), i., ii. on new lines."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    out: list[str] = []
+    for line in lines:
+        starts_subpart = re.match(r"^(\([a-z]\)|[ivx]+\.)(\s|$)", line)
+        if out and not starts_subpart:
+            out[-1] += " " + line
+        else:
+            out.append(line)
+    return "\n".join(out)
