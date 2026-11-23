@@ -13,3 +13,7 @@ src/extractor.egg-info/dependency_links.txt
 src/extractor.egg-info/entry_points.txt
 src/extractor.egg-info/requires.txt
 src/extractor.egg-info/top_level.txt
+src/viewer/__init__.py
+src/viewer/__main__.py
+src/viewer/app.py
+src/viewer/loader.py

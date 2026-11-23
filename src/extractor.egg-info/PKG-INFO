@@ -6,6 +6,8 @@ Requires-Python: >=3.12
 Description-Content-Type: text/markdown
 License-File: LICENSE
 Requires-Dist: pymupdf>=1.24
+Provides-Extra: viewer
+Requires-Dist: streamlit>=1.40; extra == "viewer"
 Provides-Extra: dev
 Requires-Dist: pytest>=8; extra == "dev"
 Dynamic: license-file
