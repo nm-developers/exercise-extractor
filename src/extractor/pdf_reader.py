@@ -55,7 +55,45 @@ def read_pages(pdf_path: Path, start_page: int, end_page: int) -> list[tuple[int
         return [(n, doc[n - 1].get_text()) for n in range(start_page, end_page + 1)]
 
 
-def has_text(pdf_path: Path, sample_pages: int = 20) -> bool:
-    """Quick check: does the PDF contain real text (not just scanned images)?"""
+DIGITAL = "digital"            # real text: the extractor works normally
+SCANNED = "scanned"            # page images with no text: needs OCR
+SCANNED_OCR = "scanned_ocr"    # page images with a hidden OCR text layer: text may contain errors
+
+
+def detect_pdf_type(pdf_path: Path, sample_size: int = 15) -> str:
+    """Classify a PDF as digital, scanned, or scanned with an OCR text layer.
+
+    Looks at pages spread across the whole book. A scanned page is one where a single
+    image covers most of the page; it counts as "with text" if it has a real amount of text.
+    """
     with pymupdf.open(pdf_path) as doc:
-        return any(doc[i].get_text().strip() for i in range(min(sample_pages, doc.page_count)))
+        n = doc.page_count
+        step = max(1, n // sample_size)
+        sample = range(0, n, step)
+
+        image_no_text = image_with_text = 0
+        for i in sample:
+            page = doc[i]
+            has_text = len(page.get_text().strip()) >= 50
+            if _is_full_page_image(page):
+                if has_text:
+                    image_with_text += 1
+                else:
+                    image_no_text += 1
+
+    total = len(sample)
+    if image_no_text >= total / 2:
+        return SCANNED
+    if image_with_text >= total / 2:
+        return SCANNED_OCR
+    return DIGITAL
+
+
+def _is_full_page_image(page, min_coverage: float = 0.7) -> bool:
+    """True if one image covers at least `min_coverage` of the page area."""
+    page_area = page.rect.width * page.rect.height
+    for image in page.get_image_info():
+        x0, y0, x1, y1 = image["bbox"]
+        if (x1 - x0) * (y1 - y0) >= min_coverage * page_area:
+            return True
+    return False

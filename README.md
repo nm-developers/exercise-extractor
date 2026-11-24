@@ -29,6 +29,7 @@ exercise-extractor/
 │       └── app.py          # Streamlit interface
 ├── raw_data/               # PDFs (not tracked by Git)
 └── exercises/              # output (not tracked by Git)
+    └── raw_exercises/      # automatic copy of every extraction
 ```
 
 ## Setup
@@ -49,8 +50,10 @@ python -m extractor raw_data -o results       # custom output folder
 python -m viewer                              # open the viewer in the browser
 ```
 
+Every extraction is also copied to `exercises/raw_exercises/` (created automatically), whatever output folder you choose.
+
 ## Known limitations
 
 - Equations and figures that are images in the PDF are not extracted (their text is missing).
-- Scanned PDFs are skipped (they would need OCR).
+- Scanned PDFs are detected and skipped (they would need OCR). Scans that already have an OCR text layer are processed, with a warning, since their text may contain errors.
 - PDFs without a table of contents are not supported yet.
