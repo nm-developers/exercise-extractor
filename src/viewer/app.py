@@ -67,6 +67,12 @@ for ex in exercises:
         st.markdown(as_markdown(ex["text"]) or "_(no text — probably an image in the PDF)_")
         for letter, choice in ex.get("choices", {}).items():
             st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
+        if ex.get("answer") or ex.get("explanation"):
+            with st.expander("Show answer"):
+                if ex.get("answer"):
+                    st.success(f"Answer: ({ex['answer']})")
+                if ex.get("explanation"):
+                    st.markdown(as_markdown(ex["explanation"]))
 
 # --- Raw JSON (useful for debugging the extractor) -----------------------------
 with st.expander("Show raw JSON for this section"):

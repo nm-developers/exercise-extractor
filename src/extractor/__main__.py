@@ -10,7 +10,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from extractor import exporter, parser, pdf_reader
+from extractor import answers, exporter, parser, pdf_reader
 
 
 def process_pdf(pdf_path: Path, out_dir: Path) -> None:
@@ -30,10 +30,18 @@ def process_pdf(pdf_path: Path, out_dir: Path) -> None:
         section.exercises = parser.parse_section(pages)
         print(f"   {section.title:<40} pages {section.start_page:>3}–{section.end_page:<3} → {len(section.exercises)} exercises")
 
+    # Answers: read every solutions section and attach the answers to the exercises.
+    all_answers: answers.Answers = {}
+    for section in pdf_reader.find_answer_sections(pdf_path):
+        pages = pdf_reader.read_pages(pdf_path, section.start_page, section.end_page)
+        for key, items in answers.parse_answers(pages, section.title).items():
+            all_answers.setdefault(key, {}).update(items)
+    matched = answers.attach_answers(sections, all_answers)
+
     exporter.save_json(sections, out_dir / f"{pdf_path.stem}.json")
     exporter.save_txt(sections, out_dir / f"{pdf_path.stem}.txt")
     total = sum(len(s.exercises) for s in sections)
-    print(f"   ✅ {total} exercises saved")
+    print(f"   ✅ {total} exercises saved ({matched} with answers)")
 
 
 def main() -> None:

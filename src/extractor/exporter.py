@@ -26,5 +26,9 @@ def save_txt(sections: list[Section], path: Path) -> None:
             lines.append(f"\n{ex.number}. {ex.text}   (p. {ex.page})")
             for letter, choice in ex.choices.items():
                 lines.append(f"   ({letter}) {choice}")
+            if ex.answer:
+                lines.append(f"   ✔ Answer: ({ex.answer})")
+            if ex.explanation:
+                lines.append(f"   Explanation: {ex.explanation}")
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")

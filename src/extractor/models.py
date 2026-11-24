@@ -11,6 +11,8 @@ class Exercise:
     context: str = ""                                  # shared text, e.g. "Questions 5 and 6 refer to..."
     part: str = ""                                     # e.g. "Section I: Multiple Choice"
     page: int = 0                                      # page where the exercise starts
+    answer: str = ""                                   # correct option ("B") for multiple choice
+    explanation: str = ""                              # solution / explanation text
 
 
 @dataclass

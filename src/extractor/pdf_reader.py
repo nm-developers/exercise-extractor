@@ -13,12 +13,25 @@ EXERCISE_SECTION_TITLES = re.compile(
     re.IGNORECASE,
 )
 
-# Titles that look like exercise sections but are not (answers, solutions...).
-EXCLUDED_TITLES = re.compile(r"solutions?|answers?|soluciones|respuestas", re.IGNORECASE)
+# Titles of answer/solution sections (also used to exclude them from the exercises).
+ANSWER_SECTION_TITLES = re.compile(r"solutions?|answers?|soluciones|respuestas", re.IGNORECASE)
 
 
 def find_exercise_sections(pdf_path: Path) -> list[Section]:
-    """Use the PDF's table of contents (bookmarks) to locate exercise sections.
+    """Sections that contain exercises (e.g. "Chapter 3 Review Questions", "Practice Test 1")."""
+    return _find_sections(
+        pdf_path,
+        keep=lambda title: bool(EXERCISE_SECTION_TITLES.search(title)) and not ANSWER_SECTION_TITLES.search(title),
+    )
+
+
+def find_answer_sections(pdf_path: Path) -> list[Section]:
+    """Sections that contain answers (e.g. "Solutions to Chapter Review Questions")."""
+    return _find_sections(pdf_path, keep=lambda title: bool(ANSWER_SECTION_TITLES.search(title)))
+
+
+def _find_sections(pdf_path: Path, keep) -> list[Section]:
+    """Use the PDF's table of contents (bookmarks) to locate sections whose title passes `keep`.
 
     A section runs from its bookmark's page until the page before the next bookmark.
     """
@@ -28,7 +41,7 @@ def find_exercise_sections(pdf_path: Path) -> list[Section]:
 
     sections = []
     for i, (_level, title, page) in enumerate(toc):
-        if not EXERCISE_SECTION_TITLES.search(title.strip()) or EXCLUDED_TITLES.search(title):
+        if not keep(title.strip()):
             continue
         next_page = toc[i + 1][2] if i + 1 < len(toc) else page_count + 1
         end_page = max(page, next_page - 1)
