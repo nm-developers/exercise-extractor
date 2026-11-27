@@ -8,42 +8,74 @@ import pymupdf
 from extractor.models import Section
 
 # Table-of-contents titles that mark an exercise section.
+# Singular words with \b on purpose: "Limits Drill 1" matches, a part title like "Part IV: Drills" does not.
 EXERCISE_SECTION_TITLES = re.compile(
-    r"review questions|^practice test \d+$|^exercises?$|^problems?$|ejercicios|problemas",
+    r"review questions|\bpractice test\b|\bpractice exam\b|\bdiagnostic test\b|\bdrill\b|\bquiz\b"
+    r"|^exercises?$|^problems?$|ejercicios|problemas",
     re.IGNORECASE,
 )
 
 # Titles of answer/solution sections (also used to exclude them from the exercises).
-ANSWER_SECTION_TITLES = re.compile(r"solutions?|answers?|soluciones|respuestas", re.IGNORECASE)
+ANSWER_SECTION_TITLES = re.compile(r"solutions?|answers?|explanations?|soluciones|respuestas", re.IGNORECASE)
+
+
+# Titles that mention a test but are not exercises ("How to Score Practice Test 1").
+NOT_EXERCISE_TITLES = re.compile(r"\bhow to\b|\bscor(e|ing)\b|strateg|\bguide\b|\boverview\b", re.IGNORECASE)
+
+# Untitled answer bookmarks that continue the answer section just before them.
+GENERIC_ANSWER_TITLES = re.compile(r"^(answer key|answers?|explanations?|solutions?)$", re.IGNORECASE)
 
 
 def find_exercise_sections(pdf_path: Path) -> list[Section]:
-    """Sections that contain exercises (e.g. "Chapter 3 Review Questions", "Practice Test 1")."""
-    return _find_sections(
+    """Sections that contain exercises (e.g. "Chapter 3 Review Questions", "Limits Drill 1").
+
+    If a matching bookmark contains another matching bookmark (e.g. "Part II: Practice Test 1"
+    around "Practice Test 1"), only the inner one is kept, so exercises are not counted twice.
+    """
+    sections = _find_sections(
         pdf_path,
-        keep=lambda title: bool(EXERCISE_SECTION_TITLES.search(title)) and not ANSWER_SECTION_TITLES.search(title),
+        keep=lambda title: bool(EXERCISE_SECTION_TITLES.search(title))
+        and not ANSWER_SECTION_TITLES.search(title)
+        and not NOT_EXERCISE_TITLES.search(title),
     )
+    return [
+        s for s in sections
+        if not any(o is not s and s.start_page <= o.start_page and o.end_page <= s.end_page
+                   and (o.start_page, o.end_page) != (s.start_page, s.end_page) for o in sections)
+    ]
 
 
 def find_answer_sections(pdf_path: Path) -> list[Section]:
-    """Sections that contain answers (e.g. "Solutions to Chapter Review Questions")."""
-    return _find_sections(pdf_path, keep=lambda title: bool(ANSWER_SECTION_TITLES.search(title)))
+    """Sections that contain answers (e.g. "Solutions to Chapter Review Questions").
+
+    Untitled bookmarks such as "Answer Key" or "Explanations" that directly follow an answer
+    section are merged into it (e.g. "Diagnostic Test Answers and Explanations" + "Explanations").
+    """
+    merged: list[Section] = []
+    for s in _find_sections(pdf_path, keep=lambda title: bool(ANSWER_SECTION_TITLES.search(title))):
+        if GENERIC_ANSWER_TITLES.match(s.title) and merged and s.start_page <= merged[-1].end_page + 1:
+            merged[-1].end_page = max(merged[-1].end_page, s.end_page)
+        else:
+            merged.append(s)
+    return merged
 
 
 def _find_sections(pdf_path: Path, keep) -> list[Section]:
     """Use the PDF's table of contents (bookmarks) to locate sections whose title passes `keep`.
 
-    A section runs from its bookmark's page until the page before the next bookmark.
+    A section runs from its bookmark's page until the page before the next bookmark at the
+    same or a higher level, so sub-bookmarks (e.g. "Answer Key", "Explanations") stay inside it.
     """
     with pymupdf.open(pdf_path) as doc:
         toc = doc.get_toc()  # list of [level, title, page]
         page_count = doc.page_count
 
     sections = []
-    for i, (_level, title, page) in enumerate(toc):
+    for i, (level, title, page) in enumerate(toc):
         if not keep(title.strip()):
             continue
-        next_page = toc[i + 1][2] if i + 1 < len(toc) else page_count + 1
+        following = [p for lvl, _t, p in toc[i + 1:] if lvl <= level]
+        next_page = following[0] if following else page_count + 1
         end_page = max(page, next_page - 1)
         sections.append(Section(title=title.strip(), start_page=page, end_page=end_page))
     return sections

@@ -16,8 +16,15 @@ CHOICE_START = re.compile(r"^\(([A-E])\)\s*(.*)$")
 # "(a) ..." at the start of a line (sub-part of a free-response question).
 SUBPART_START = re.compile(r"^\([a-z]\)")
 
-# Part headings: "Section I", "SECTION II", "Section I: Multiple Choice" (but not long sentences).
-PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v)\s*(?::.*)?$", re.IGNORECASE)
+# Part headings: "Section I", "SECTION II", "Section I: Multiple Choice", "SECTION I, Part A"
+# (but not long sentences like "Section I of this examination contains...").
+PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v)\s*(?:[:,].*)?$", re.IGNORECASE)
+
+# "SECTION I, Part B": a sub-part of the same section; its numbering continues (29, 30...).
+SUBPART_LABEL = re.compile(r",\s*part\s+[a-z]\b", re.IGNORECASE)
+
+# Headings in answer sections after which the numbering starts again at 1.
+RESTART_HEADING = re.compile(r"^(answer key|explanations)$", re.IGNORECASE)
 
 # Shared text for several questions: "Questions 5 and 6 refer to the following material."
 SHARED_CONTEXT = re.compile(r"^questions?\s+(\d+)\s*(?:and|-|–|through|to)\s*(\d+)\s+refer", re.IGNORECASE)
@@ -83,9 +90,19 @@ def parse_section(pages: list[tuple[int, str]]) -> list[Exercise]:
 def _handle_line(s: _State, line: str, page_number: int) -> None:
     # 1. New part ("Section I: Multiple Choice") -> numbering restarts.
     if m := PART_HEADING.match(line):
+        if SUBPART_LABEL.search(line) and s.parts and s.parts[-1][0] == m.group(1).lower():
+            return  # "SECTION I, Part B" right after Section I: same section, numbering continues
         s.finish_current()
         s.collecting_context = False
         s.parts.append((m.group(1).lower(), line))
+        return
+
+    # 1b. "ANSWER KEY" / "EXPLANATIONS": numbering restarts at 1 inside the same part.
+    #     Recorded as a repeat of the current part, so only the last run (the explanations) is kept.
+    if RESTART_HEADING.match(line):
+        s.finish_current()
+        s.collecting_context = False
+        s.parts.append(s.parts[-1] if s.parts else ("", ""))
         return
 
     # 2. Start of a shared-context block ("Questions 5 and 6 refer to...").
