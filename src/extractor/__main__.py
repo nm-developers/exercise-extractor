@@ -4,6 +4,7 @@ Usage:
     python -m extractor raw_data                 # every PDF/EPUB in a folder
     python -m extractor raw_data/book.pdf        # a single PDF (or .epub)
     python -m extractor raw_data -o my_output    # choose the output folder
+    python -m extractor raw_data --skip-existing # skip books whose .json is already in the output folder
 
 Every run ALSO saves a copy of all results in RAW_COPY_DIR ("exercises/raw_exercises"),
 whatever output folder is chosen.
@@ -68,6 +69,11 @@ def main() -> None:
     arg_parser = argparse.ArgumentParser(description="Extract exercises from textbook PDFs and EPUBs.")
     arg_parser.add_argument("input", type=Path, help="A PDF/EPUB file or a folder of them")
     arg_parser.add_argument("-o", "--output", type=Path, default=Path("exercises"), help="Output folder (default: exercises)")
+    arg_parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip books that already have a .json result in the output folder (e.g. to re-run only failed books)",
+    )
     args = arg_parser.parse_args()
 
     if args.input.is_file():
@@ -93,7 +99,13 @@ def main() -> None:
     # Process every book; a book that fails (damaged file, unreadable content...) is
     # reported and skipped, so the remaining books are still processed.
     failed: list[tuple[Path, str]] = []
+    already_done: list[Path] = []
     for book in books:
+        # --skip-existing: a book is done if its .json result is already in the chosen output folder.
+        if args.skip_existing and (args.output / f"{book.stem}.json").is_file():
+            print(f"\n📘 {book.name}\n   ⏭ Already extracted (found in {args.output}/) — skipped")
+            already_done.append(book)
+            continue
         try:
             process_book(book, out_dirs)
         except KeyboardInterrupt:
@@ -104,7 +116,12 @@ def main() -> None:
             failed.append((book, reason))
 
     print("\nResults saved in: " + ", ".join(f"{folder}/" for folder in out_dirs))
-    print(f"Books processed: {len(books) - len(failed)} of {len(books)}")
+    processed = len(books) - len(failed) - len(already_done)
+    summary = f"Books: {processed} processed"
+    if args.skip_existing:
+        summary += f", {len(already_done)} already extracted (skipped)"
+    summary += f", {len(failed)} failed — {len(books)} in total"
+    print(summary)
     if failed:
         print(f"\n⚠ {len(failed)} file(s) could not be processed:")
         for book, reason in failed:
