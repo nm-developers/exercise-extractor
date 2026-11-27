@@ -1,12 +1,15 @@
 # Textbooks (PDFs) — not uploaded to GitHub
 raw_data/
+!raw_data/.gitkeep
 
 # Prototypes built from external sources (such as AI)
 prototypes/
 
 # Script output
 exercises/
+!exercises/.gitkeep
 generated_exercises/
+!generated_exercises/.gitkeep
 
 # Python
 __pycache__/
