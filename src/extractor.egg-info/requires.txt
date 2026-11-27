@@ -1,7 +1,0 @@
-pymupdf>=1.24
-
-[dev]
-pytest>=8
-
-[viewer]
-streamlit>=1.40

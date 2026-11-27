@@ -3,12 +3,39 @@
 import json
 from pathlib import Path
 
+# Subfolders that are not subjects (the extractor's automatic copy of every result).
+SKIP_FOLDERS = {"raw_exercises"}
+
+# Name used for books saved directly in the output folder (not in a subject subfolder).
+MAIN_FOLDER = "(main folder)"
+
 
 def list_json_files(folder: Path) -> list[Path]:
-    """All .json files in the output folder, sorted by name."""
+    """All .json files directly in a folder, sorted by name."""
     if not folder.is_dir():
         return []
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".json")
+
+
+def find_books(root: Path) -> dict[str, list[Path]]:
+    """All .json files in `root` and its subfolders, grouped by subject.
+
+    The subject is the subfolder a file is in, e.g. exercises/AP Physics 1/book.json -> "AP Physics 1".
+    Files directly in `root` go under MAIN_FOLDER. Subfolders named in SKIP_FOLDERS are ignored
+    (so books are not listed twice), unless `root` itself is that folder.
+    """
+    if not root.is_dir():
+        return {}
+    books: dict[str, list[Path]] = {}
+    for path in sorted(root.rglob("*")):
+        if not (path.is_file() and path.suffix.lower() == ".json"):
+            continue
+        relative_folder = path.parent.relative_to(root)
+        if any(part in SKIP_FOLDERS for part in relative_folder.parts):
+            continue
+        subject = relative_folder.as_posix() if relative_folder.parts else MAIN_FOLDER
+        books.setdefault(subject, []).append(path)
+    return dict(sorted(books.items(), key=lambda kv: (kv[0] == MAIN_FOLDER, kv[0].lower())))
 
 
 def load_sections(json_path: Path) -> list[dict]:

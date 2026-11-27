@@ -1,6 +1,6 @@
 # Textbook Exercise Extractor
 
-Extracts exercises **and their answers** from textbook PDFs, saves them as readable text and structured JSON, and lets you browse them in a web viewer.
+Extracts exercises **and their answers** from textbook PDFs and EPUBs, saves them as readable text and structured JSON, and lets you browse them in a web viewer.
 
 ## How it works
 
@@ -27,7 +27,7 @@ exercise-extractor/
 │       ├── __main__.py     # `python -m viewer` launches the app
 │       ├── loader.py       # read and filter the JSON files
 │       └── app.py          # Streamlit interface
-├── raw_data/               # PDFs (not tracked by Git)
+├── raw_data/               # PDFs / EPUBs (not tracked by Git)
 └── exercises/              # output (not tracked by Git)
     └── raw_exercises/      # automatic copy of every extraction
 ```
@@ -43,8 +43,8 @@ pip install -e ".[viewer]"
 ## Usage
 
 ```bash
-python -m extractor raw_data                  # all PDFs in a folder
-python -m extractor raw_data/book.pdf         # a single PDF
+python -m extractor raw_data                  # all PDFs/EPUBs in a folder
+python -m extractor raw_data/book.pdf         # a single PDF (or .epub)
 python -m extractor raw_data -o results       # custom output folder
 
 python -m viewer                              # open the viewer in the browser
@@ -56,4 +56,5 @@ Every extraction is also copied to `exercises/raw_exercises/` (created automatic
 
 - Equations and figures that are images in the PDF are not extracted (their text is missing).
 - Scanned PDFs are detected and skipped (they would need OCR). Scans that already have an OCR text layer are processed, with a warning, since their text may contain errors.
-- PDFs without a table of contents are not supported yet.
+- Books without a table of contents are not supported yet.
+- EPUB page numbers come from PyMuPDF's layout, so they don't match a printed edition.

@@ -1,8 +1,8 @@
 """Command-line entry point.
 
 Usage:
-    python -m extractor raw_data                 # every PDF in a folder
-    python -m extractor raw_data/book.pdf        # a single PDF
+    python -m extractor raw_data                 # every PDF/EPUB in a folder
+    python -m extractor raw_data/book.pdf        # a single PDF (or .epub)
     python -m extractor raw_data -o my_output    # choose the output folder
 
 Every run ALSO saves a copy of all results in RAW_COPY_DIR ("exercises/raw_exercises"),
@@ -15,62 +15,73 @@ from pathlib import Path
 
 from extractor import answers, exporter, parser, pdf_reader
 
+# File types the extractor can read (PyMuPDF opens both).
+SUPPORTED_EXTENSIONS = {".pdf", ".epub"}
+
 # Folder that always receives a copy of every extraction (created if missing).
 RAW_COPY_DIR = Path("exercises") / "raw_exercises"
 
 
-def process_pdf(pdf_path: Path, out_dirs: list[Path]) -> None:
-    print(f"\n📘 {pdf_path.name}")
+def process_book(book_path: Path, out_dirs: list[Path]) -> None:
+    print(f"\n📘 {book_path.name}")
 
-    pdf_type = pdf_reader.detect_pdf_type(pdf_path)
-    if pdf_type == pdf_reader.SCANNED:
+    if book_path.suffix.lower() == ".epub":
+        print("   EPUB (text-based; page numbers depend on PyMuPDF's layout, not a printed edition)")
+        book_type = pdf_reader.DIGITAL
+    else:
+        book_type = pdf_reader.detect_pdf_type(book_path)
+
+    if book_type == pdf_reader.SCANNED:
         print("   ⚠ Scanned PDF (images only, no text) — needs OCR. Skipped.")
         return
-    if pdf_type == pdf_reader.SCANNED_OCR:
+    if book_type == pdf_reader.SCANNED_OCR:
         print("   ⚠ Scanned PDF with an OCR text layer — processing, but the text may contain errors.")
-    else:
+    elif book_path.suffix.lower() == ".pdf":
         print("   Digital PDF (real text)")
 
-    sections = pdf_reader.find_exercise_sections(pdf_path)
+    sections = pdf_reader.find_exercise_sections(book_path)
     if not sections:
         print("   ⚠ No exercise sections found in the table of contents. Skipped.")
         return
 
     for section in sections:
-        pages = pdf_reader.read_pages(pdf_path, section.start_page, section.end_page)
+        pages = pdf_reader.read_pages(book_path, section.start_page, section.end_page)
         section.exercises = parser.parse_section(pages)
         print(f"   {section.title:<40} pages {section.start_page:>3}–{section.end_page:<3} → {len(section.exercises)} exercises")
 
     # Answers: read every solutions section and attach the answers to the exercises.
     all_answers: answers.Answers = {}
-    for section in pdf_reader.find_answer_sections(pdf_path):
-        pages = pdf_reader.read_pages(pdf_path, section.start_page, section.end_page)
+    for section in pdf_reader.find_answer_sections(book_path):
+        pages = pdf_reader.read_pages(book_path, section.start_page, section.end_page)
         for key, items in answers.parse_answers(pages, section.title).items():
             all_answers.setdefault(key, {}).update(items)
     matched = answers.attach_answers(sections, all_answers)
 
     for out_dir in out_dirs:
-        exporter.save_json(sections, out_dir / f"{pdf_path.stem}.json")
-        exporter.save_txt(sections, out_dir / f"{pdf_path.stem}.txt")
+        exporter.save_json(sections, out_dir / f"{book_path.stem}.json")
+        exporter.save_txt(sections, out_dir / f"{book_path.stem}.txt")
     total = sum(len(s.exercises) for s in sections)
     print(f"   ✅ {total} exercises saved ({matched} with answers)")
 
 
 def main() -> None:
-    arg_parser = argparse.ArgumentParser(description="Extract exercises from textbook PDFs.")
-    arg_parser.add_argument("input", type=Path, help="A PDF file or a folder of PDFs")
+    arg_parser = argparse.ArgumentParser(description="Extract exercises from textbook PDFs and EPUBs.")
+    arg_parser.add_argument("input", type=Path, help="A PDF/EPUB file or a folder of them")
     arg_parser.add_argument("-o", "--output", type=Path, default=Path("exercises"), help="Output folder (default: exercises)")
     args = arg_parser.parse_args()
 
     if args.input.is_file():
-        pdfs = [args.input]
+        if args.input.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            sys.exit(f"Unsupported file type: {args.input.name} (use .pdf or .epub)")
+        books = [args.input]
     elif args.input.is_dir():
-        pdfs = sorted(args.input.glob("*.pdf"))
+        # Only files directly inside the folder (subfolders are ignored); .PDF/.EPUB also accepted.
+        books = sorted(p for p in args.input.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS)
     else:
         sys.exit(f"Not found: {args.input}")
 
-    if not pdfs:
-        sys.exit(f"No PDF files found in {args.input}")
+    if not books:
+        sys.exit(f"No PDF or EPUB files found in {args.input}")
 
     # The chosen output folder + the raw copy folder (only once if they are the same folder).
     out_dirs = [args.output]
@@ -79,9 +90,25 @@ def main() -> None:
     for folder in out_dirs:
         folder.mkdir(parents=True, exist_ok=True)
 
-    for pdf in pdfs:
-        process_pdf(pdf, out_dirs)
+    # Process every book; a book that fails (damaged file, unreadable content...) is
+    # reported and skipped, so the remaining books are still processed.
+    failed: list[tuple[Path, str]] = []
+    for book in books:
+        try:
+            process_book(book, out_dirs)
+        except KeyboardInterrupt:
+            raise
+        except Exception as error:
+            reason = f"{type(error).__name__}: {error}"
+            print(f"   ❌ Could not process this file — skipped.\n      File:   {book}\n      Reason: {reason}")
+            failed.append((book, reason))
+
     print("\nResults saved in: " + ", ".join(f"{folder}/" for folder in out_dirs))
+    print(f"Books processed: {len(books) - len(failed)} of {len(books)}")
+    if failed:
+        print(f"\n⚠ {len(failed)} file(s) could not be processed:")
+        for book, reason in failed:
+            print(f"   - {book.name}\n     {reason}")
 
 
 if __name__ == "__main__":

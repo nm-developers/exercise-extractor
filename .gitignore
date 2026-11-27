@@ -1,15 +1,17 @@
 # Textbooks (PDFs) — not uploaded to GitHub
 raw_data/
 
-# Prototypes build from external sources (such as AI)
+# Prototypes built from external sources (such as AI)
 prototypes/
 
 # Script output
 exercises/
+generated_exercises/
 
 # Python
 __pycache__/
 *.pyc
+*.egg-info/
 
 # Jupyter
 .ipynb_checkpoints/

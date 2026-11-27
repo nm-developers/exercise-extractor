@@ -10,7 +10,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from viewer.loader import filter_exercises, list_json_files, load_sections
+from viewer.loader import filter_exercises, find_books, load_sections
 
 st.set_page_config(page_title="Exercise Viewer", page_icon="📘", layout="wide")
 
@@ -24,13 +24,27 @@ def as_markdown(text: str) -> str:
 st.sidebar.title("📘 Exercise Viewer")
 
 folder = Path(st.sidebar.text_input("Output folder", value="exercises"))
-json_files = list_json_files(folder)
-if not json_files:
-    st.warning(f"No JSON files found in `{folder}/`. Run `python -m extractor raw_data` first.")
+books_by_subject = find_books(folder)
+if not books_by_subject:
+    st.warning(f"No JSON files found in `{folder}/` or its subfolders. Run the extractor first.")
     st.stop()
 
-json_path = st.sidebar.selectbox("Book", json_files, format_func=lambda p: p.stem)
+ALL = "All subjects"
+subject = st.sidebar.selectbox("Subject", [ALL, *books_by_subject])
+if subject == ALL:
+    choices = [(s, p) for s, paths in books_by_subject.items() for p in paths]
+else:
+    choices = [(subject, p) for p in books_by_subject[subject]]
+
+book_subject, json_path = st.sidebar.selectbox(
+    "Book",
+    choices,
+    format_func=lambda c: f"{c[0]} / {c[1].stem}" if subject == ALL else c[1].stem,
+)
 sections = load_sections(json_path)
+if not sections:
+    st.warning(f"`{json_path.name}` has no exercise sections.")
+    st.stop()
 
 section_titles = [f"{s['title']} ({len(s['exercises'])})" for s in sections]
 section_index = st.sidebar.selectbox("Section", range(len(sections)), format_func=lambda i: section_titles[i])
@@ -42,7 +56,7 @@ search = st.sidebar.text_input("Search text")
 
 # --- Overview -----------------------------------------------------------------
 st.title(section["title"])
-st.caption(f"{json_path.stem} · pages {section['start_page']}–{section['end_page']}")
+st.caption(f"{book_subject} · {json_path.stem} · pages {section['start_page']}–{section['end_page']}")
 
 total = sum(len(s["exercises"]) for s in sections)
 col1, col2, col3 = st.columns(3)
