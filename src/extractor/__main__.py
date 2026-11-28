@@ -5,6 +5,7 @@ Usage:
     python -m extractor raw_data/book.pdf        # a single PDF (or .epub)
     python -m extractor raw_data -o my_output    # choose the output folder
     python -m extractor raw_data --skip-existing # skip books whose .json is already in the output folder
+    python -m extractor raw_data --ocr           # OCR scanned PDFs first (saved as "<name> (OCR).pdf")
 
 Every run ALSO saves a copy of all results in RAW_COPY_DIR ("exercises/raw_exercises"),
 whatever output folder is chosen.
@@ -14,7 +15,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from extractor import answers, exporter, parser, pdf_reader
+from extractor import answers, exporter, ocr, parser, pdf_reader
 
 # File types the extractor can read (PyMuPDF opens both).
 SUPPORTED_EXTENSIONS = {".pdf", ".epub"}
@@ -23,8 +24,10 @@ SUPPORTED_EXTENSIONS = {".pdf", ".epub"}
 RAW_COPY_DIR = Path("exercises") / "raw_exercises"
 
 
-def process_book(book_path: Path, out_dirs: list[Path]) -> None:
+def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False) -> bool:
+    """Extract one book. Returns True if results were saved, False if it was skipped."""
     print(f"\n📘 {book_path.name}")
+    name = ocr.result_name(book_path)          # results keep the original book's name
 
     if book_path.suffix.lower() == ".epub":
         print("   EPUB (text-based; page numbers depend on PyMuPDF's layout, not a printed edition)")
@@ -32,10 +35,20 @@ def process_book(book_path: Path, out_dirs: list[Path]) -> None:
     else:
         book_type = pdf_reader.detect_pdf_type(book_path)
 
+    # --ocr: create the "(OCR)" version of a scanned PDF and extract from it instead.
+    if use_ocr and book_type != pdf_reader.DIGITAL and not ocr.is_ocr_version(book_path):
+        target = ocr.ocr_version_of(book_path)
+        print(f"   🔎 Scanned PDF — running OCR (this can take several minutes)...")
+        ocr.run_ocr(book_path, target)
+        print(f"   ✔ OCR done, saved as: {target.name}")
+        book_path, book_type = target, pdf_reader.SCANNED_OCR
+
     if book_type == pdf_reader.SCANNED:
-        print("   ⚠ Scanned PDF (images only, no text) — needs OCR. Skipped.")
-        return
-    if book_type == pdf_reader.SCANNED_OCR:
+        print("   ⚠ Scanned PDF (images only, no text) — run with --ocr to process it. Skipped.")
+        return False
+    if ocr.is_ocr_version(book_path):
+        print("   OCR version — processing (the OCR text may contain errors, especially in formulas).")
+    elif book_type == pdf_reader.SCANNED_OCR:
         print("   ⚠ Scanned PDF with an OCR text layer — processing, but the text may contain errors.")
     elif book_path.suffix.lower() == ".pdf":
         print("   Digital PDF (real text)")
@@ -43,7 +56,7 @@ def process_book(book_path: Path, out_dirs: list[Path]) -> None:
     sections = pdf_reader.find_exercise_sections(book_path)
     if not sections:
         print("   ⚠ No exercise sections found in the table of contents. Skipped.")
-        return
+        return False
 
     for section in sections:
         pages = pdf_reader.read_pages(book_path, section.start_page, section.end_page)
@@ -59,10 +72,11 @@ def process_book(book_path: Path, out_dirs: list[Path]) -> None:
     matched = answers.attach_answers(sections, all_answers)
 
     for out_dir in out_dirs:
-        exporter.save_json(sections, out_dir / f"{book_path.stem}.json")
-        exporter.save_txt(sections, out_dir / f"{book_path.stem}.txt")
+        exporter.save_json(sections, out_dir / f"{name}.json")
+        exporter.save_txt(sections, out_dir / f"{name}.txt")
     total = sum(len(s.exercises) for s in sections)
     print(f"   ✅ {total} exercises saved ({matched} with answers)")
+    return True
 
 
 def main() -> None:
@@ -73,6 +87,12 @@ def main() -> None:
         "--skip-existing",
         action="store_true",
         help="Skip books that already have a .json result in the output folder (e.g. to re-run only failed books)",
+    )
+    arg_parser.add_argument(
+        "--ocr",
+        action="store_true",
+        help='OCR scanned PDFs before extracting them; the result is saved as "<name> (OCR).pdf" and reused later '
+             "(needs OCRmyPDF, Tesseract and Ghostscript)",
     )
     args = arg_parser.parse_args()
 
@@ -89,6 +109,10 @@ def main() -> None:
     if not books:
         sys.exit(f"No PDF or EPUB files found in {args.input}")
 
+    # If a book already has an "(OCR)" version, use that instead of the original (no second OCR run).
+    books = sorted({ocr.ocr_version_of(b) if not ocr.is_ocr_version(b) and ocr.ocr_version_of(b).is_file() else b
+                    for b in books})
+
     # The chosen output folder + the raw copy folder (only once if they are the same folder).
     out_dirs = [args.output]
     if args.output.resolve() != RAW_COPY_DIR.resolve():
@@ -100,14 +124,16 @@ def main() -> None:
     # reported and skipped, so the remaining books are still processed.
     failed: list[tuple[Path, str]] = []
     already_done: list[Path] = []
+    nothing_found: list[Path] = []
     for book in books:
         # --skip-existing: a book is done if its .json result is already in the chosen output folder.
-        if args.skip_existing and (args.output / f"{book.stem}.json").is_file():
+        if args.skip_existing and (args.output / f"{ocr.result_name(book)}.json").is_file():
             print(f"\n📘 {book.name}\n   ⏭ Already extracted (found in {args.output}/) — skipped")
             already_done.append(book)
             continue
         try:
-            process_book(book, out_dirs)
+            if not process_book(book, out_dirs, use_ocr=args.ocr):
+                nothing_found.append(book)
         except KeyboardInterrupt:
             raise
         except Exception as error:
@@ -116,11 +142,11 @@ def main() -> None:
             failed.append((book, reason))
 
     print("\nResults saved in: " + ", ".join(f"{folder}/" for folder in out_dirs))
-    processed = len(books) - len(failed) - len(already_done)
-    summary = f"Books: {processed} processed"
+    processed = len(books) - len(failed) - len(already_done) - len(nothing_found)
+    summary = f"Books: {processed} extracted"
     if args.skip_existing:
         summary += f", {len(already_done)} already extracted (skipped)"
-    summary += f", {len(failed)} failed — {len(books)} in total"
+    summary += f", {len(nothing_found)} skipped (nothing to extract), {len(failed)} failed — {len(books)} in total"
     print(summary)
     if failed:
         print(f"\n⚠ {len(failed)} file(s) could not be processed:")

@@ -16,25 +16,39 @@ CHAPTER_HEADING = re.compile(r"^chapter\s+(\d+)\s*:", re.IGNORECASE)
 GROUP_IN_TITLE = re.compile(r"(chapter|practice test)\s+(\d+)", re.IGNORECASE)
 
 # Roman numeral of a part heading ("Section II: Free Response" -> "ii").
-PART_NUMERAL = re.compile(r"section\s+(i{1,3}|iv|v)\b", re.IGNORECASE)
+PART_NUMERAL = re.compile(r"section\s+(i{1,3}|iv|v|[il|]{1,3})(?![a-z])", re.IGNORECASE)
 
-# The correct option of a multiple-choice answer, alone on the first line.
-ANSWER_LETTER = re.compile(r"^([A-E])(?:\s+(.*))?$", re.DOTALL)
+# The correct option of a multiple-choice answer at the start of the first line:
+# "B", "B Because...", "B. Because...", "(B) Because..."
+ANSWER_LETTER = re.compile(r"^\(?([A-E])\)?[.:]?(?:\s+(.*))?$", re.DOTALL)
 
-GroupKey = tuple[str, int]               # e.g. ("chapter", 3) or ("practice test", 1)
+# Words that turn an exercise title into its answer section's title:
+# "Limits Drill 1"  <->  "2. Limits Drill 1 Answers and Explanations"
+ANSWER_WORDS = re.compile(r"[\s:\-–]*\b(answers?|answer key|solutions?|explanations?)\b.*$", re.IGNORECASE)
+LEADING_NUMBER = re.compile(r"^\s*\d+[.)]\s*")   # "27. AB Calculus Practice Test" -> "AB Calculus Practice Test"
+
+GroupKey = tuple[str, int | str]         # ("chapter", 3), ("practice test", 1) or ("title", "limits drill 1")
 AnswerKey = tuple[str, int]              # (part numeral, exercise number), e.g. ("i", 4)
 Answers = dict[GroupKey, dict[AnswerKey, tuple[str, str]]]   # -> (answer letter, explanation)
 
 
 def group_key(title: str) -> GroupKey | None:
-    """Which chapter/test a section title refers to."""
+    """Which chapter/test a section title refers to.
+
+    "Chapter 3 ..." and "Practice Test 1 ..." are matched by number. Otherwise the title itself is
+    used, without its leading number and without words like "Answers and Explanations", so an
+    exercise section and its answer section get the same key.
+    """
     m = GROUP_IN_TITLE.search(title)
-    return (m.group(1).lower(), int(m.group(2))) if m else None
+    if m:
+        return (m.group(1).lower(), int(m.group(2)))
+    base = ANSWER_WORDS.sub("", LEADING_NUMBER.sub("", title)).strip(" :-–").lower()
+    return ("title", " ".join(base.split())) if base else None
 
 
 def part_numeral(part: str) -> str:
     m = PART_NUMERAL.search(part or "")
-    return m.group(1).lower() if m else ""
+    return m.group(1).lower().replace("l", "i").replace("|", "i") if m else ""
 
 
 def parse_answers(pages: list[tuple[int, str]], title: str) -> Answers:
@@ -58,9 +72,18 @@ def attach_answers(sections: list[Section], answers: Answers) -> int:
     for section in sections:
         group = answers.get(group_key(section.title), {})
         for ex in section.exercises:
-            found = group.get((part_numeral(ex.part), ex.number))
+            numeral = part_numeral(ex.part)
+            found = group.get((numeral, ex.number))
+            # An unlabelled first part and "Section I" are the same thing (one side may lack the heading).
+            if not found and numeral in ("", "i"):
+                found = group.get(("i" if numeral == "" else "", ex.number))
             if found:
-                ex.answer, ex.explanation = found
+                letter, explanation = found
+                if letter and not ex.choices and explanation[:1].islower():
+                    # No options, and the text continues in lowercase: the "letter" was just
+                    # the first word of a sentence (e.g. "A function is..."), not an answer.
+                    explanation, letter = f"{letter} {explanation}".strip(), ""
+                ex.answer, ex.explanation = letter, explanation
                 matched += 1
     return matched
 
