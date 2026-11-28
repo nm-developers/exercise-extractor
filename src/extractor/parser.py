@@ -8,7 +8,8 @@ import re
 from extractor.models import Exercise
 
 # "12. Some question..." or just "12." at the start of a line.
-EXERCISE_START = re.compile(r"^(\d{1,3})\.\s*(.*)$")
+# A comma is also accepted because OCR often reads the period as one ("4, An ideal gas...").
+EXERCISE_START = re.compile(r"^(\d{1,3})[.,]\s*(.*)$")
 
 # "(A) answer" at the start of a line (multiple-choice option).
 CHOICE_START = re.compile(r"^\(([A-E])\)\s*(.*)$")
@@ -18,7 +19,8 @@ SUBPART_START = re.compile(r"^\([a-z]\)")
 
 # Part headings: "Section I", "SECTION II", "Section I: Multiple Choice", "SECTION I, Part A"
 # (but not long sentences like "Section I of this examination contains...").
-PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v)\s*(?:[:,].*)?$", re.IGNORECASE)
+# OCR variants are accepted too: "Section Il" / "Section |" (lowercase L or | instead of I).
+PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v|[il|]{1,3})\s*(?:[:,\]].*)?$", re.IGNORECASE)
 
 # "SECTION I, Part B": a sub-part of the same section; its numbering continues (29, 30...).
 SUBPART_LABEL = re.compile(r",\s*part\s+[a-z]\b", re.IGNORECASE)
@@ -90,11 +92,12 @@ def parse_section(pages: list[tuple[int, str]]) -> list[Exercise]:
 def _handle_line(s: _State, line: str, page_number: int) -> None:
     # 1. New part ("Section I: Multiple Choice") -> numbering restarts.
     if m := PART_HEADING.match(line):
-        if SUBPART_LABEL.search(line) and s.parts and s.parts[-1][0] == m.group(1).lower():
+        numeral = _roman(m.group(1))
+        if SUBPART_LABEL.search(line) and s.parts and s.parts[-1][0] == numeral:
             return  # "SECTION I, Part B" right after Section I: same section, numbering continues
         s.finish_current()
         s.collecting_context = False
-        s.parts.append((m.group(1).lower(), line))
+        s.parts.append((numeral, line))
         return
 
     # 1b. "ANSWER KEY" / "EXPLANATIONS": numbering restarts at 1 inside the same part.
@@ -186,6 +189,11 @@ def _resolve_parts(s: _State) -> list[Exercise]:
             exercise.part = group_names[g]
             result.append(exercise)
     return result
+
+
+def _roman(numeral: str) -> str:
+    """Normalize a section numeral, fixing OCR look-alikes: "Il" -> "ii", "|" -> "i"."""
+    return numeral.lower().replace("l", "i").replace("|", "i")
 
 
 def _clean(text: str) -> str:

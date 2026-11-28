@@ -16,7 +16,7 @@ CHAPTER_HEADING = re.compile(r"^chapter\s+(\d+)\s*:", re.IGNORECASE)
 GROUP_IN_TITLE = re.compile(r"(chapter|practice test)\s+(\d+)", re.IGNORECASE)
 
 # Roman numeral of a part heading ("Section II: Free Response" -> "ii").
-PART_NUMERAL = re.compile(r"section\s+(i{1,3}|iv|v)\b", re.IGNORECASE)
+PART_NUMERAL = re.compile(r"section\s+(i{1,3}|iv|v|[il|]{1,3})(?![a-z])", re.IGNORECASE)
 
 # The correct option of a multiple-choice answer at the start of the first line:
 # "B", "B Because...", "B. Because...", "(B) Because..."
@@ -48,7 +48,7 @@ def group_key(title: str) -> GroupKey | None:
 
 def part_numeral(part: str) -> str:
     m = PART_NUMERAL.search(part or "")
-    return m.group(1).lower() if m else ""
+    return m.group(1).lower().replace("l", "i").replace("|", "i") if m else ""
 
 
 def parse_answers(pages: list[tuple[int, str]], title: str) -> Answers:
