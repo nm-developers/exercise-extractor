@@ -10,7 +10,7 @@ Extracts exercises **and their answers** from textbook PDFs and EPUBs, saves the
 4. **Save** one `.json` and one `.txt` file per book.
 5. **Browse** the results in a Streamlit viewer, grouped by subject (one subfolder per subject).
 
-Optionally, scanned PDFs can be OCR'd first (`--ocr`) to give them a real text layer.
+Optionally, scanned PDFs can be OCR'd first (`--ocr`), and formula images in EPUBs can be converted to text (`--formulas`).
 
 ## Project structure
 
@@ -25,6 +25,7 @@ exercise-extractor/
 │   │   ├── parser.py       # text → exercises
 │   │   ├── answers.py      # solutions → answers attached to exercises
 │   │   ├── ocr.py          # optional OCR step for scanned PDFs
+│   │   ├── formulas.py     # optional formula-image → text step for EPUBs
 │   │   └── exporter.py     # save .json / .txt
 │   └── viewer/             # browse the results
 │       ├── __main__.py     # `python -m viewer` launches the app
@@ -82,6 +83,10 @@ Needed only for `--ocr`:
    - **Ghostscript** (PDF processing)
 3. Make sure both are on the `PATH`: `tesseract --version` and `gswin64c --version` (Windows) or `gs --version` (Linux/macOS) must print a version.
 
+### Optional: formula support
+
+Needed only for `--formulas` (math OCR): `pip install -e ".[viewer,formulas]"`. This installs **pix2tex** and **PyTorch** (a large download, 1–2 GB). The OCR model (~120 MB) is downloaded automatically the first time it runs.
+
 ## Usage
 
 ```bash
@@ -103,6 +108,7 @@ Every extraction is also copied to `exercises/raw_exercises/`, whatever output f
 | `-o FOLDER`, `--output FOLDER` | Output folder (default: `exercises`) |
 | `--skip-existing` | Skip books that already have a `.json` in the output folder — useful to re-run only books that failed |
 | `--ocr` | OCR scanned PDFs before extracting them (see below) |
+| `--formulas` | EPUBs: replace inline formula images with text (see below) |
 
 Options can be combined, e.g. `--skip-existing --ocr`.
 
@@ -114,6 +120,19 @@ Options can be combined, e.g. `--skip-existing --ocr`.
 - Results keep the original name (`Book.json`), so `--skip-existing` works the same way. Books already extracted are skipped **before** OCR, so the slow step runs only when needed.
 - OCR takes time (minutes per book) and its text can contain errors, especially in formulas.
 
+### Formulas (`--formulas`)
+
+Many EPUBs store small formulas (fractions, exponents…) as images, so their text is missing. With `--formulas`, each **inline** formula image is replaced by text, taken from (in order):
+
+1. the image's **alt text**, if it has one;
+2. its **file name**, if it describes the formula (e.g. `…_40by3_r1.jpg` → `40/3`);
+3. **math OCR** with pix2tex, giving LaTeX (e.g. `$\frac{d^{2}y}{dx^{2}}$`).
+
+- Figures and graphs are left alone; the original EPUB is never modified (a temporary copy is used).
+- OCR results are cached in `<book folder>/.formula_cache/<book>.json`, so later runs are fast. The **first run is slow** (about 1–2 s per image; a book can have thousands).
+- For tiny images (e.g. a small `4/3`), an OCR result is kept only if it looks like a simple formula; otherwise the image is left as is, because a wrong value is worse than a missing one.
+- Without pix2tex installed, only steps 1 and 2 are used.
+
 ### Errors
 
 A book that cannot be processed (e.g. a damaged file) is reported with the reason and skipped; the remaining books are still processed. A summary at the end lists extracted, skipped and failed books.
@@ -122,6 +141,7 @@ A book that cannot be processed (e.g. a damaged file) is reported with the reaso
 
 - Equations and figures that are images in the book are not extracted (their text is missing).
 - **Books without a table of contents (bookmarks) are not supported yet** — this includes most scanned books, even after OCR.
+- Formula OCR (`--formulas`) can misread formulas, especially very small ones; it currently works for EPUBs only.
 - OCR text can be inaccurate: formulas are usually garbled, and misread question numbers (e.g. "1." read as "lL") can cause missing exercises or answers.
 - Scanned PDFs without `--ocr` are skipped; scans that already have an OCR text layer are processed with a warning.
 - EPUB page numbers come from PyMuPDF's layout, so they don't match a printed edition.
