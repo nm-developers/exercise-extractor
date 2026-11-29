@@ -6,6 +6,7 @@ or:
     streamlit run src/viewer/app.py
 """
 
+import re
 from pathlib import Path
 
 import streamlit as st
@@ -15,9 +16,26 @@ from viewer.loader import filter_exercises, find_books, load_sections
 st.set_page_config(page_title="Exercise Viewer", page_icon="📘", layout="wide")
 
 
+# "$...$" whose content looks like LaTeX (from formula OCR), e.g. "$\frac{40}{3}$".
+LATEX_SPAN = re.compile(r"\$([^$\n]+)\$")
+LATEX_HINT = re.compile(r"[\\^_{}]")
+
+
 def as_markdown(text: str) -> str:
-    """Make plain text safe for Markdown: keep line breaks, don't treat $ as LaTeX."""
-    return text.replace("$", r"\$").replace("\n", "  \n")
+    """Make extracted text safe for Markdown, keeping line breaks.
+
+    LaTeX formulas between $...$ are kept so Streamlit renders them as real formulas;
+    any other "$" (e.g. "$5") is escaped so it is shown as a plain dollar sign.
+    """
+    parts, last = [], 0
+    for m in LATEX_SPAN.finditer(text):
+        if not LATEX_HINT.search(m.group(1)):
+            continue
+        parts.append(text[last:m.start()].replace("$", r"\$"))
+        parts.append(f"${m.group(1).strip()}$")
+        last = m.end()
+    parts.append(text[last:].replace("$", r"\$"))
+    return "".join(parts).replace("\n", "  \n")
 
 
 # --- Sidebar: choose file, section and filters --------------------------------
