@@ -130,7 +130,7 @@ Many EPUBs store small formulas (fractions, exponents…) as images, so their te
 
 - Figures and graphs are left alone; the original EPUB is never modified (a temporary copy is used).
 - OCR results are cached in `<book folder>/.formula_cache/<book>.json`, so later runs are fast. The **first run is slow** (about 1–2 s per image; a book can have thousands).
-- For tiny images (e.g. a small `4/3`), an OCR result is kept only if it looks like a simple formula; otherwise the image is left as is, because a wrong value is worse than a missing one.
+- Every OCR result is checked before use (also results already in the cache): results that look wrong — unbalanced brackets, symbols that don't occur in AP math/physics (e.g. `\phantom`, unmatched `\rangle`) — are rejected and the image is left as is, because a wrong value is worse than a missing one. Tiny images (e.g. a small `4/3`) are stricter: only simple formulas are accepted.
 - Without pix2tex installed, only steps 1 and 2 are used.
 
 ### Errors

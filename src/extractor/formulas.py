@@ -46,6 +46,12 @@ TINY_HEIGHT = 60
 SIMPLE_PART = r"(?:-?\s*(?:\d+(?:\.\d+)?|[a-z]|\\(?:sin|cos|tan|sec|csc|cot|ln|log|pi|theta|sqrt\{[0-9a-z]+\}))\s*)+"
 SIMPLE_FORMULA = re.compile(rf"^(?:\\frac\{{{SIMPLE_PART}\}}\{{{SIMPLE_PART}\}}|{SIMPLE_PART})$")
 
+# Commands that math OCR produces when it misreads an image; they don't appear in AP math/physics.
+SUSPICIOUS = re.compile(
+    r"\\(?:phantom|vphantom|hphantom|mathcal|cal|not|frown|smile|slash|Upsilon|wp|aleph|natural|flat|sharp"
+    r"|clubsuit|spadesuit|heartsuit|diamondsuit|dagger|ddagger|mho|daleth|beth|gimel)(?![a-zA-Z])"
+)
+
 
 @dataclass
 class FormulaStats:
@@ -55,10 +61,12 @@ class FormulaStats:
     from_ocr: int = 0
     cached: int = 0          # of the above, how many came from the cache
     failed: int = 0          # left as image (OCR unavailable or failed)
+    rejected: int = 0        # OCR result looked wrong: left as image
 
     def summary(self) -> str:
         return (f"{self.images} formula images: {self.from_alt} from alt text, {self.from_name} from file names, "
-                f"{self.from_ocr} by OCR ({self.cached} cached), {self.failed} left as image")
+                f"{self.from_ocr} by OCR ({self.cached} cached), "
+                f"{self.failed} left as image ({self.rejected} of them because the OCR result looked wrong)")
 
 
 @contextmanager
@@ -132,21 +140,50 @@ def _formula_text(src, attrs, folder, epub, cache, stats, ocr) -> str | None:
     if name_text:
         stats.from_name += 1
         return name_text
-    if src in cache:
-        stats.from_ocr += 1
-        stats.cached += 1
-        return cache[src]
-    if ocr is None or not ocr.available:
-        return None
     image_bytes = _read_image(epub, folder, src)
-    if image_bytes is None:
+    if src in cache:
+        latex, from_cache = cache[src].strip("$"), True
+    else:
+        if ocr is None or not ocr.available or image_bytes is None:
+            return None
+        latex, from_cache = ocr.read(image_bytes, MAX_OCR_WIDTH, MAX_OCR_HEIGHT), False
+        if not latex:
+            return None
+        cache[src] = f"${latex}$"          # cache every result: the check below can change without re-running OCR
+    # Every OCR result (new or cached) must pass the plausibility check, otherwise the image stays.
+    if not plausible_latex(latex, tiny=_is_tiny(image_bytes)):
+        stats.rejected += 1
         return None
-    latex = ocr.read(image_bytes, MAX_OCR_WIDTH, MAX_OCR_HEIGHT)
-    if not latex:
-        return None
-    cache[src] = f"${latex}$"
     stats.from_ocr += 1
-    return cache[src]
+    stats.cached += from_cache
+    return f"${latex}$"
+
+
+def plausible_latex(latex: str, tiny: bool = False) -> bool:
+    """Does an OCR result look like a real formula? (wrong text is worse than missing text)"""
+    if tiny:                                       # tiny images: only simple formulas are trusted
+        return bool(SIMPLE_FORMULA.match(latex.replace("\\,", " ")))
+    if SUSPICIOUS.search(latex):
+        return False
+    if latex.count("{") != latex.count("}"):
+        return False
+    if len(re.findall(r"\\left(?![a-zA-Z])", latex)) != len(re.findall(r"\\right(?![a-zA-Z])", latex)):
+        return False
+    if latex.count("\\langle") != latex.count("\\rangle"):
+        return False
+    if "\\displaystyle" in latex[1:] and not latex.lstrip().startswith(("\\displaystyle", "{\\displaystyle")):
+        return False                               # \displaystyle in the middle of a formula: OCR noise
+    return True
+
+
+def _is_tiny(image_bytes: bytes | None) -> bool:
+    if image_bytes is None:
+        return False
+    try:
+        from PIL import Image
+        return Image.open(io.BytesIO(image_bytes)).height <= TINY_HEIGHT
+    except Exception:
+        return False
 
 
 def _from_file_name(src: str) -> str | None:
@@ -205,12 +242,9 @@ class _MathOCR:
         if image.width > max_width or image.height > max_height:
             return None                            # too big: a figure, not an inline formula
         try:
-            latex = self._model(image).strip()
+            return self._model(image).strip() or None
         except Exception:
             return None
-        if image.height <= TINY_HEIGHT and not SIMPLE_FORMULA.match(latex.replace("\\,", " ")):
-            return None                            # implausible result for a tiny image: keep the image
-        return latex or None
 
     def _load(self) -> bool:
         try:
