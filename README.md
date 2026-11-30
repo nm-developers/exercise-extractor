@@ -7,8 +7,8 @@ Extracts exercises **and their answers** from textbook PDFs and EPUBs, saves the
 1. **Find exercise sections** using the book's table of contents (bookmarks), e.g. *"Chapter 3 Review Questions"*, *"Limits Drill 1"* or *"Practice Test 1"*.
 2. **Split them into exercises**: numbered questions, multiple-choice options (A)–(E), sub-parts (a), (b), sub-items i., ii., and shared context ("Questions 5 and 6 refer to…").
 3. **Find answer sections** (e.g. *"Solutions to Chapter Review Questions"*, *"… Answers and Explanations"*) and attach each answer and explanation to its exercise.
-4. **Save** one `.json` and one `.txt` file per book.
-5. **Browse** the results in a Streamlit viewer, grouped by subject (one subfolder per subject).
+4. **Save** one `.json` and one `.txt` file per book, plus the exercises' **figures** as PNG files.
+5. **Browse** the results in a Streamlit viewer, grouped by subject (one subfolder per subject), with figures and rendered formulas.
 
 Optionally, scanned PDFs can be OCR'd first (`--ocr`), and formula images in EPUBs can be converted to text (`--formulas`).
 
@@ -33,6 +33,8 @@ exercise-extractor/
 │       └── app.py          # Streamlit interface
 ├── raw_data/               # books (contents not tracked by Git)
 ├── exercises/              # output (contents not tracked by Git)
+│   ├── <book>.json / .txt  # results
+│   ├── <book>_images/      # figures used by the exercises
 │   └── raw_exercises/      # automatic copy of every extraction
 └── generated_exercises/    # generator output (contents not tracked by Git)
 ```
@@ -133,13 +135,21 @@ Many EPUBs store small formulas (fractions, exponents…) as images, so their te
 - Every OCR result is checked before use (also results already in the cache): results that look wrong — unbalanced brackets, symbols that don't occur in AP math/physics (e.g. `\phantom`, unmatched `\rangle`) — are rejected and the image is left as is, because a wrong value is worse than a missing one. Tiny images (e.g. a small `4/3`) are stricter: only simple formulas are accepted.
 - Without pix2tex installed, only steps 1 and 2 are used.
 
+### Figures
+
+Images in the exercise pages are saved as PNG files in `<output>/<book>_images/` and listed in each exercise's `"images"` field (paths relative to the `.json`); the viewer shows them under the question.
+
+- A figure is attached to the exercise whose text it appears in, or — if it appears after an exercise's answer options — to the **next** exercise (figures usually come right before their question, "…in the figure above"). Figures inside a shared-context block ("Questions 5 and 6 refer to…") go to all those questions.
+- Small images (icons, inline formula pieces, under 60 pt) and full-page scan backgrounds are ignored.
+- When the same figure appears twice in a row (EPUBs often contain two sizes), only one copy is kept — the larger one, unless it is cut by the page edge.
+
 ### Errors
 
 A book that cannot be processed (e.g. a damaged file) is reported with the reason and skipped; the remaining books are still processed. A summary at the end lists extracted, skipped and failed books.
 
 ## Known limitations
 
-- Equations and figures that are images in the book are not extracted (their text is missing).
+- Formulas that are images are missing as text unless `--formulas` converts them (EPUBs only). Figures are saved as images, but a figure could occasionally be attached to the wrong exercise.
 - **Books without a table of contents (bookmarks) are not supported yet** — this includes most scanned books, even after OCR.
 - Formula OCR (`--formulas`) can misread formulas, especially very small ones; it currently works for EPUBs only.
 - OCR text can be inaccurate: formulas are usually garbled, and misread question numbers (e.g. "1." read as "lL") can cause missing exercises or answers.

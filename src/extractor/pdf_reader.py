@@ -81,10 +81,63 @@ def _find_sections(pdf_path: Path, keep) -> list[Section]:
     return sections
 
 
-def read_pages(pdf_path: Path, start_page: int, end_page: int) -> list[tuple[int, str]]:
-    """Return [(page_number, text), ...] for an inclusive, 1-based page range."""
+IMAGE_MARKER = "[[IMG:{}]]"     # placed in the text where an image appears
+MIN_IMAGE_SIZE = 60             # points: smaller images (icons, inline formula pieces) are not figures
+MAX_IMAGE_COVERAGE = 0.7        # images covering more of the page are scan backgrounds, not figures
+IMAGE_DPI = 150
+
+
+def read_pages(pdf_path: Path, start_page: int, end_page: int,
+               images: dict[str, bytes] | None = None) -> list[tuple[int, str]]:
+    """Return [(page_number, text), ...] for an inclusive, 1-based page range.
+
+    If `images` is a dict, each figure on the pages is rendered as PNG and stored in it under an id
+    (e.g. "p27_1"), and a marker line "[[IMG:p27_1]]" is put in the text where the image appears,
+    so the parser can attach it to the right exercise.
+    """
     with pymupdf.open(pdf_path) as doc:
-        return [(n, doc[n - 1].get_text()) for n in range(start_page, end_page + 1)]
+        if images is None:
+            return [(n, doc[n - 1].get_text()) for n in range(start_page, end_page + 1)]
+        state: dict = {}   # shared across pages, so a figure duplicated over a page break is detected
+        return [(n, _text_with_images(doc[n - 1], n, images, state)) for n in range(start_page, end_page + 1)]
+
+
+def _text_with_images(page, page_number: int, images: dict[str, bytes], state: dict | None = None) -> str:
+    """The page text (same as get_text()), with a marker line where each figure is."""
+    state = {} if state is None else state
+    page_area = page.rect.width * page.rect.height
+    parts, seen, count = [], set(), 0
+    previous = state.get("previous")   # (id, width, height, fits) of the last figure, if no text came after it
+    flags = pymupdf.TEXTFLAGS_BLOCKS | pymupdf.TEXT_PRESERVE_IMAGES
+    for x0, y0, x1, y1, text, _block_no, block_type in page.get_text("blocks", flags=flags):
+        if block_type == 0:
+            parts.append(text)
+            if text.strip():
+                previous = None
+            continue
+        width, height = x1 - x0, y1 - y0
+        box = (round(x0), round(y0), round(x1), round(y1))
+        if width < MIN_IMAGE_SIZE or height < MIN_IMAGE_SIZE or width * height >= MAX_IMAGE_COVERAGE * page_area \
+                or box in seen:
+            continue
+        seen.add(box)
+        clip = pymupdf.Rect(x0, y0, x1, y1)
+        r = page.rect
+        fits = x0 > r.x0 + 1 and y0 > r.y0 + 1 and x1 < r.x1 - 1 and y1 < r.y1 - 1   # not cut by the page edge
+        # Same figure twice in a row at two sizes (EPUBs often have one copy per reading system),
+        # possibly across a page break: keep one copy — the larger one, unless it is cut by the page edge.
+        if previous and abs(width / height - previous[1] / previous[2]) < 0.06 * (width / height):
+            if fits and (width > previous[1] or not previous[3]):
+                images[previous[0]] = page.get_pixmap(clip=clip, dpi=IMAGE_DPI).tobytes("png")
+                previous = (previous[0], width, height, fits)
+            continue
+        count += 1
+        image_id = f"p{page_number}_{count}"
+        images[image_id] = page.get_pixmap(clip=clip, dpi=IMAGE_DPI).tobytes("png")
+        parts.append("\n" + IMAGE_MARKER.format(image_id) + "\n")
+        previous = (image_id, width, height, fits)
+    state["previous"] = previous
+    return "".join(parts)
 
 
 DIGITAL = "digital"            # real text: the extractor works normally

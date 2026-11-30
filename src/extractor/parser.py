@@ -25,6 +25,9 @@ PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v|[il|]{1,3})\s*(?:[:,\]].*)?$
 # "SECTION I, Part B": a sub-part of the same section; its numbering continues (29, 30...).
 SUBPART_LABEL = re.compile(r",\s*part\s+[a-z]\b", re.IGNORECASE)
 
+# Marker that pdf_reader puts where an image appears: "[[IMG:p27_1]]".
+IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)\]\]$")
+
 # Headings in answer sections after which the numbering starts again at 1.
 RESTART_HEADING = re.compile(r"^(answer key|explanations)$", re.IGNORECASE)
 
@@ -54,6 +57,8 @@ class _State:
         self.context_lines: list[str] = []
         self.context_range: tuple[int, int] | None = None
         self.collecting_context = False
+        self.context_images: list[str] = []    # images inside a "Questions X and Y refer to..." block
+        self.pending_images: list[str] = []    # images waiting for the next exercise
 
     @property
     def part_id(self) -> int:
@@ -90,6 +95,18 @@ def parse_section(pages: list[tuple[int, str]]) -> list[Exercise]:
 
 
 def _handle_line(s: _State, line: str, page_number: int) -> None:
+    # 0. An image. It belongs to the shared context, to the current exercise (if it appears
+    #    in the question text), or to the NEXT exercise (if it appears after the current one's
+    #    options: figures usually come right before their question, "...in the figure above").
+    if m := IMAGE_MARKER.match(line):
+        if s.collecting_context:
+            s.context_images.append(m.group(1))
+        elif s.current is not None and s.current_choice is None:
+            s.current.images.append(m.group(1))
+        else:
+            s.pending_images.append(m.group(1))
+        return
+
     # 1. New part ("Section I: Multiple Choice") -> numbering restarts.
     if m := PART_HEADING.match(line):
         numeral = _roman(m.group(1))
@@ -97,6 +114,7 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
             return  # "SECTION I, Part B" right after Section I: same section, numbering continues
         s.finish_current()
         s.collecting_context = False
+        s.pending_images = []                  # images before a section heading are not exercise figures
         s.parts.append((numeral, line))
         return
 
@@ -113,6 +131,7 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
         s.finish_current()
         s.context_range = (int(m.group(1)), int(m.group(2)))
         s.context_lines = [line]
+        s.context_images = []
         s.collecting_context = True
         return
 
@@ -131,7 +150,10 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
             if s.context_range and s.context_range[0] <= number <= s.context_range[1]:
                 context = _clean(" ".join(s.context_lines))
             part = s.parts[s.part_id][1] if s.parts else ""
-            s.current = Exercise(number=number, text=rest, part=part, page=page_number, context=context)
+            images = (list(s.context_images) if context else []) + s.pending_images
+            s.pending_images = []
+            s.current = Exercise(number=number, text=rest, part=part, page=page_number, context=context,
+                                 images=images)
             return
 
     # 4. Lines of a shared-context block.

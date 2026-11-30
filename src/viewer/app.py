@@ -97,6 +97,12 @@ for ex in exercises:
         if ex.get("context"):
             st.info(as_markdown(ex["context"]))
         st.markdown(as_markdown(ex["text"]) or "_(no text — probably an image in the PDF)_")
+        for image in ex.get("images", []):
+            image_path = json_path.parent / image
+            if image_path.is_file():
+                st.image(str(image_path))
+            else:
+                st.caption(f"(image not found: {image})")
         for letter, choice in ex.get("choices", {}).items():
             st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
         if ex.get("answer") or ex.get("explanation"):

@@ -74,8 +74,9 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
         print("   ⚠ No exercise sections found in the table of contents. Skipped.")
         return False
 
+    images: dict[str, bytes] = {}             # figures found in the exercise pages, by id
     for section in sections:
-        pages = pdf_reader.read_pages(source, section.start_page, section.end_page)
+        pages = pdf_reader.read_pages(source, section.start_page, section.end_page, images=images)
         section.exercises = parser.parse_section(pages)
         print(f"   {section.title:<40} pages {section.start_page:>3}–{section.end_page:<3} → {len(section.exercises)} exercises")
 
@@ -88,10 +89,14 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     matched = answers.attach_answers(sections, all_answers)
 
     for out_dir in out_dirs:
+        exporter.save_images(sections, images, out_dir, name)
+    exporter.image_paths(sections, name)
+    for out_dir in out_dirs:
         exporter.save_json(sections, out_dir / f"{name}.json")
         exporter.save_txt(sections, out_dir / f"{name}.txt")
     total = sum(len(s.exercises) for s in sections)
-    print(f"   ✅ {total} exercises saved ({matched} with answers)")
+    with_images = sum(1 for s in sections for ex in s.exercises if ex.images)
+    print(f"   ✅ {total} exercises saved ({matched} with answers, {with_images} with images)")
     return True
 
 
