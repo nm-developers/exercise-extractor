@@ -38,6 +38,41 @@ def as_markdown(text: str) -> str:
     return "".join(parts).replace("\n", "  \n")
 
 
+STEP = re.compile(r"\s*\b(Step\s+\d+\s*:)")
+
+
+def with_step_lines(markdown_text: str) -> str:
+    """Start each "Step N:" of an explanation on its own line, in bold."""
+    return STEP.sub(lambda m: f"\n\n**{m.group(1)}**", markdown_text).strip()
+
+
+IMAGE_MARKER = re.compile(r"\[\[IMG:([\w.-]+)\]\]")
+
+
+def show_image(image_path: Path) -> None:
+    if image_path.is_file():
+        st.image(str(image_path))
+    else:
+        st.caption(f"(image not found: {image_path.name})")
+
+
+def show_explanation(text: str, images: list[str], base: Path) -> None:
+    """Show the explanation with each image where its [[IMG:id]] marker is in the text."""
+    by_id = {Path(image).stem: image for image in images}
+    shown = set()
+    chunks = IMAGE_MARKER.split(text)      # text, id, text, id, ...
+    for i, chunk in enumerate(chunks):
+        if i % 2:
+            if chunk in by_id:
+                show_image(base / by_id[chunk])
+                shown.add(chunk)
+        elif chunk.strip():
+            st.markdown(with_step_lines(as_markdown(chunk.strip())))
+    for image_id, image in by_id.items():  # images without a marker (older JSON files): at the end
+        if image_id not in shown:
+            show_image(base / image)
+
+
 # --- Sidebar: choose file, section and filters --------------------------------
 st.sidebar.title("📘 Exercise Viewer")
 
@@ -109,8 +144,7 @@ for ex in exercises:
             with st.expander("Show answer"):
                 if ex.get("answer"):
                     st.success(f"Answer: ({ex['answer']})")
-                if ex.get("explanation"):
-                    st.markdown(as_markdown(ex["explanation"]))
+                show_explanation(ex.get("explanation", ""), ex.get("explanation_images", []), json_path.parent)
 
 # --- Raw JSON (useful for debugging the extractor) -----------------------------
 with st.expander("Show raw JSON for this section"):

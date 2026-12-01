@@ -59,6 +59,7 @@ class _State:
         self.collecting_context = False
         self.context_images: list[str] = []    # images inside a "Questions X and Y refer to..." block
         self.pending_images: list[str] = []    # images waiting for the next exercise
+        self.images_to_current = False
 
     @property
     def part_id(self) -> int:
@@ -80,9 +81,13 @@ class _State:
         return previous[-1] + 1 if previous else 1
 
 
-def parse_section(pages: list[tuple[int, str]]) -> list[Exercise]:
-    """Split the pages of one exercise section into Exercise objects."""
+def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False) -> list[Exercise]:
+    """Split the pages of one exercise section into Exercise objects.
+
+    images_to_current=True (used for answers): an image always belongs to the item it appears in.
+    """
     s = _State()
+    s.images_to_current = images_to_current
 
     for page_number, text in pages:
         for raw_line in text.splitlines():
@@ -101,8 +106,13 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
     if m := IMAGE_MARKER.match(line):
         if s.collecting_context:
             s.context_images.append(m.group(1))
-        elif s.current is not None and s.current_choice is None:
+        elif s.current is not None and (s.current_choice is None or s.images_to_current):
             s.current.images.append(m.group(1))
+            if s.images_to_current:            # answers: keep the image's position in the text
+                if s.current_choice:
+                    s.current.choices[s.current_choice] += f" {line}"
+                else:
+                    s.current.text += f"\n{line}"
         else:
             s.pending_images.append(m.group(1))
         return

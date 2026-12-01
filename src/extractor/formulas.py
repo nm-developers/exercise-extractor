@@ -38,7 +38,7 @@ NAME_FRACTION = re.compile(r"^(-?[a-z0-9.]{1,10})by(-?[a-z0-9.]{1,10})$", re.IGN
 MATH_WORDS = re.compile(r"sin|cos|tan|sec|csc|cot|ln|log|pi|sqrt|\d", re.IGNORECASE)
 
 MAX_OCR_HEIGHT = 160   # pixels: taller images are treated as figures, not inline formulas
-MAX_OCR_WIDTH = 700
+MAX_OCR_WIDTH = 5000   # practically no limit: formulas can be long lines (height decides)
 
 # Tiny images (e.g. a 17x54 px "4/3") are often misread by math OCR, and a wrong value is worse
 # than a missing one. For them, a result is accepted only if it looks like a simple formula.

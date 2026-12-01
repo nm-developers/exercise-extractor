@@ -14,7 +14,7 @@ def save_json(sections: list[Section], path: Path) -> None:
 
 def save_images(sections: list[Section], images: dict[str, bytes], out_dir: Path, name: str) -> None:
     """Save the images used by the exercises as PNG files in "<out_dir>/<name>_images/"."""
-    used = {image_id for s in sections for ex in s.exercises for image_id in ex.images}
+    used = {image_id for s in sections for ex in s.exercises for image_id in ex.images + ex.explanation_images}
     if not used:
         return
     folder = out_dir / f"{name}_images"
@@ -28,6 +28,7 @@ def image_paths(sections: list[Section], name: str) -> None:
     for s in sections:
         for ex in s.exercises:
             ex.images = [f"{name}_images/{image_id}.png" for image_id in ex.images]
+            ex.explanation_images = [f"{name}_images/{image_id}.png" for image_id in ex.explanation_images]
 
 
 def save_txt(sections: list[Section], path: Path) -> None:
@@ -50,5 +51,7 @@ def save_txt(sections: list[Section], path: Path) -> None:
                 lines.append(f"   ✔ Answer: ({ex.answer})")
             if ex.explanation:
                 lines.append(f"   Explanation: {ex.explanation}")
+            for image in ex.explanation_images:
+                lines.append(f"   [explanation image: {image}]")
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")

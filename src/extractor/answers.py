@@ -29,7 +29,7 @@ LEADING_NUMBER = re.compile(r"^\s*\d+[.)]\s*")   # "27. AB Calculus Practice Tes
 
 GroupKey = tuple[str, int | str]         # ("chapter", 3), ("practice test", 1) or ("title", "limits drill 1")
 AnswerKey = tuple[str, int]              # (part numeral, exercise number), e.g. ("i", 4)
-Answers = dict[GroupKey, dict[AnswerKey, tuple[str, str]]]   # -> (answer letter, explanation)
+Answers = dict[GroupKey, dict[AnswerKey, tuple[str, str, list[str]]]]   # -> (letter, explanation, image ids)
 
 
 def group_key(title: str) -> GroupKey | None:
@@ -57,12 +57,12 @@ def parse_answers(pages: list[tuple[int, str]], title: str) -> Answers:
     for key, chunk in _split_by_chapter(pages, default=group_key(title)):
         if key is None:
             continue
-        for item in parse_section(chunk):
+        for item in parse_section(chunk, images_to_current=True):
             letter, explanation = _split_letter(item.text)
             # Explanation lines that started with "(A)", "(B)"... were read as choices: put them back.
             for opt, text in item.choices.items():
                 explanation += f"\n({opt}) {text}"
-            answers.setdefault(key, {})[(part_numeral(item.part), item.number)] = (letter, explanation.strip())
+            answers.setdefault(key, {})[(part_numeral(item.part), item.number)] = (letter, explanation.strip(), item.images)
     return answers
 
 
@@ -78,12 +78,12 @@ def attach_answers(sections: list[Section], answers: Answers) -> int:
             if not found and numeral in ("", "i"):
                 found = group.get(("i" if numeral == "" else "", ex.number))
             if found:
-                letter, explanation = found
+                letter, explanation, images = found
                 if letter and not ex.choices and explanation[:1].islower():
                     # No options, and the text continues in lowercase: the "letter" was just
                     # the first word of a sentence (e.g. "A function is..."), not an answer.
                     explanation, letter = f"{letter} {explanation}".strip(), ""
-                ex.answer, ex.explanation = letter, explanation
+                ex.answer, ex.explanation, ex.explanation_images = letter, explanation, list(images)
                 matched += 1
     return matched
 

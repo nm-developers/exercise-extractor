@@ -83,7 +83,9 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     # Answers: read every solutions section and attach the answers to the exercises.
     all_answers: answers.Answers = {}
     for section in pdf_reader.find_answer_sections(source):
-        pages = pdf_reader.read_pages(source, section.start_page, section.end_page)
+        # Images in explanations: lower size limit, so formula lines that stayed images are kept too.
+        pages = pdf_reader.read_pages(source, section.start_page, section.end_page, images=images,
+                                      min_width=80, min_height=15, id_prefix="a")
         for key, items in answers.parse_answers(pages, section.title).items():
             all_answers.setdefault(key, {}).update(items)
     matched = answers.attach_answers(sections, all_answers)
@@ -95,7 +97,7 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
         exporter.save_json(sections, out_dir / f"{name}.json")
         exporter.save_txt(sections, out_dir / f"{name}.txt")
     total = sum(len(s.exercises) for s in sections)
-    with_images = sum(1 for s in sections for ex in s.exercises if ex.images)
+    with_images = sum(1 for s in sections for ex in s.exercises if ex.images or ex.explanation_images)
     print(f"   ✅ {total} exercises saved ({matched} with answers, {with_images} with images)")
     return True
 

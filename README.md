@@ -128,7 +128,7 @@ Many EPUBs store small formulas (fractions, exponents…) as images, so their te
 
 1. the image's **alt text**, if it has one;
 2. its **file name**, if it describes the formula (e.g. `…_40by3_r1.jpg` → `40/3`);
-3. **math OCR** with pix2tex, giving LaTeX (e.g. `$\frac{d^{2}y}{dx^{2}}$`).
+3. **math OCR** with pix2tex, giving LaTeX (e.g. `$\frac{d^{2}y}{dx^{2}}$`). Formula vs. figure is decided by height: short images (up to 160 px) are treated as formulas, however wide.
 
 - Figures and graphs are left alone; the original EPUB is never modified (a temporary copy is used).
 - OCR results are cached in `<book folder>/.formula_cache/<book>.json`, so later runs are fast. The **first run is slow** (about 1–2 s per image; a book can have thousands).
@@ -140,7 +140,8 @@ Many EPUBs store small formulas (fractions, exponents…) as images, so their te
 Images in the exercise pages are saved as PNG files in `<output>/<book>_images/` and listed in each exercise's `"images"` field (paths relative to the `.json`); the viewer shows them under the question.
 
 - A figure is attached to the exercise whose text it appears in, or — if it appears after an exercise's answer options — to the **next** exercise (figures usually come right before their question, "…in the figure above"). Figures inside a shared-context block ("Questions 5 and 6 refer to…") go to all those questions.
-- Small images (icons, inline formula pieces, under 60 pt) and full-page scan backgrounds are ignored.
+- Images inside **explanations** are saved too (`"explanation_images"`) and shown in the explanation at the place where they appear in the book — e.g. formula lines that formula OCR could not convert.
+- Small images are ignored (in questions: under 60 pt; in explanations: under 80 × 15 pt), as are full-page scan backgrounds.
 - When the same figure appears twice in a row (EPUBs often contain two sizes), only one copy is kept — the larger one, unless it is cut by the page edge.
 
 ### Errors
