@@ -13,6 +13,8 @@ class Exercise:
     page: int = 0                                      # page where the exercise starts
     answer: str = ""                                   # correct option ("B") for multiple choice
     explanation: str = ""                              # solution / explanation text
+    images: list[str] = field(default_factory=list)    # figure files, relative to the .json (e.g. "Book_images/p27_1.png")
+    explanation_images: list[str] = field(default_factory=list)  # images inside the explanation (same format)
 
 
 @dataclass

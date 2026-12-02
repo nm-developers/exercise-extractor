@@ -6,18 +6,92 @@ or:
     streamlit run src/viewer/app.py
 """
 
+import re
 from pathlib import Path
 
 import streamlit as st
+from PIL import Image
 
 from viewer.loader import filter_exercises, find_books, load_sections
 
 st.set_page_config(page_title="Exercise Viewer", page_icon="📘", layout="wide")
 
 
+# "$...$" whose content looks like LaTeX (from formula OCR), e.g. "$\frac{40}{3}$".
+LATEX_SPAN = re.compile(r"\$([^$\n]+)\$")
+LATEX_HINT = re.compile(r"[\\^_{}]")
+
+
 def as_markdown(text: str) -> str:
-    """Make plain text safe for Markdown: keep line breaks, don't treat $ as LaTeX."""
-    return text.replace("$", r"\$").replace("\n", "  \n")
+    """Make extracted text safe for Markdown, keeping line breaks.
+
+    LaTeX formulas between $...$ are kept so Streamlit renders them as real formulas;
+    any other "$" (e.g. "$5") is escaped so it is shown as a plain dollar sign.
+    """
+    parts, last = [], 0
+    for m in LATEX_SPAN.finditer(text):
+        if not LATEX_HINT.search(m.group(1)):
+            continue
+        parts.append(text[last:m.start()].replace("$", r"\$"))
+        parts.append(f"${m.group(1).strip()}$")
+        last = m.end()
+    parts.append(text[last:].replace("$", r"\$"))
+    return "".join(parts).replace("\n", "  \n")
+
+
+STEP = re.compile(r"\s*\b(Step\s+\d+\s*:)")
+
+
+def with_step_lines(markdown_text: str) -> str:
+    """Start each "Step N:" of an explanation on its own line, in bold."""
+    return STEP.sub(lambda m: f"\n\n**{m.group(1)}**", markdown_text).strip()
+
+
+IMAGE_MARKER = re.compile(r"\[\[IMG:([\w.-]+)\]\]")
+
+
+DISPLAY_DPI = 150   # images are shown at their size in the book, as if rendered at this resolution
+
+
+def display_width(image_path: Path) -> int | None:
+    """Width in pixels matching the image's size in the book (saved as the PNG's dpi)."""
+    try:
+        with Image.open(image_path) as im:
+            dpi = im.info.get("dpi", (0, 0))[0]
+            return round(im.width * DISPLAY_DPI / dpi) if dpi else None
+    except Exception:
+        return None
+
+
+def show_image(image_path: Path) -> None:
+    if image_path.is_file():
+        width = display_width(image_path)
+        if width:
+            st.image(str(image_path), width=width)
+        else:
+            st.image(str(image_path))
+    else:
+        st.caption(f"(image not found: {image_path.name})")
+
+
+def show_with_images(text: str, images: list[str], base: Path, steps: bool = False,
+                     elsewhere: str = "") -> None:
+    """Show a question, option or explanation with each image where its [[IMG:id]] marker is.
+    Images with no marker in `text` or `elsewhere` (figures placed before the question, older
+    JSON files) go at the end."""
+    by_id = {Path(image).stem: image for image in images}
+    chunks = IMAGE_MARKER.split(text)      # text, id, text, id, ...
+    for i, chunk in enumerate(chunks):
+        if i % 2:
+            if chunk in by_id:
+                show_image(base / by_id[chunk])
+        elif chunk.strip():
+            markdown_text = as_markdown(chunk.strip())
+            st.markdown(with_step_lines(markdown_text) if steps else markdown_text)
+    marked = set(IMAGE_MARKER.findall(text + " " + elsewhere))
+    for image_id, image in by_id.items():
+        if image_id not in marked:
+            show_image(base / image)
 
 
 # --- Sidebar: choose file, section and filters --------------------------------
@@ -78,15 +152,23 @@ for ex in exercises:
         st.markdown(f"**{ex['number']}.** &nbsp; <span style='color:gray'>page {ex['page']}</span>", unsafe_allow_html=True)
         if ex.get("context"):
             st.info(as_markdown(ex["context"]))
-        st.markdown(as_markdown(ex["text"]) or "_(no text — probably an image in the PDF)_")
+        if ex["text"].strip() or ex.get("images"):
+            show_with_images(ex["text"], ex.get("images", []), json_path.parent,
+                             elsewhere=" ".join(ex.get("choices", {}).values()))
+        else:
+            st.markdown("_(no text — probably an image in the PDF)_")
         for letter, choice in ex.get("choices", {}).items():
-            st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
+            if IMAGE_MARKER.search(choice):
+                marked_images = [i for i in ex.get("images", []) if f"[[IMG:{Path(i).stem}]]" in choice]
+                show_with_images(f"**({letter})** {choice}", marked_images, json_path.parent)
+            else:
+                st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
         if ex.get("answer") or ex.get("explanation"):
             with st.expander("Show answer"):
                 if ex.get("answer"):
                     st.success(f"Answer: ({ex['answer']})")
-                if ex.get("explanation"):
-                    st.markdown(as_markdown(ex["explanation"]))
+                show_with_images(ex.get("explanation", ""), ex.get("explanation_images", []), json_path.parent,
+                                 steps=True)
 
 # --- Raw JSON (useful for debugging the extractor) -----------------------------
 with st.expander("Show raw JSON for this section"):

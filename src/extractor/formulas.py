@@ -1,0 +1,309 @@
+"""Optional formula step (--formulas): turn inline formula images in EPUBs into text.
+
+Many EPUBs store small formulas (fractions, exponents...) as images, so their text is missing.
+For each inline formula image, the replacement text comes from, in order:
+  1. the image's alt text, if it has one;
+  2. its file name, if it describes the formula (e.g. "..._40by3_r1.jpg" -> "40/3");
+  3. math OCR with pix2tex (image -> LaTeX, e.g. "$\\frac{40}{3}$").
+Images that are not inline formulas (figures, graphs) are left alone.
+
+The original EPUB is never modified: a temporary copy with the images replaced is extracted
+and then deleted. Results are cached per book in "<book folder>/.formula_cache/<book>.json",
+so the slow OCR runs only once per image.
+
+Math OCR requires:  pip install -e ".[formulas]"  (installs pix2tex and PyTorch).
+"""
+
+import html
+import io
+import json
+import re
+import tempfile
+import zipfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+CACHE_FOLDER = ".formula_cache"
+
+IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+ATTR = re.compile(r'(\w[\w-]*)\s*=\s*"([^"]*)"')
+
+# Hints that an image is a small inline formula rather than a figure.
+INLINE_CLASS_HINT = re.compile(r"frac|squeeze|inline|math|equat|formula", re.IGNORECASE)
+FIGURE_CLASS_HINT = re.compile(r"fig|graph|chart|diagram|cover|logo|photo", re.IGNORECASE)
+
+# Formula described by a file-name token: "40by3", "-1by2", "cosxbysiny".
+NAME_FRACTION = re.compile(r"^(-?[a-z0-9.]{1,10})by(-?[a-z0-9.]{1,10})$", re.IGNORECASE)
+MATH_WORDS = re.compile(r"sin|cos|tan|sec|csc|cot|ln|log|pi|theta|sqrt|\d", re.IGNORECASE)
+GREEK = re.compile(r"theta|alpha|beta|gamma|delta|lambda|sigma|omega|phi|pi")   # in file names: "piby4"
+
+MAX_OCR_HEIGHT = 160   # pixels: taller images are treated as figures, not inline formulas
+MAX_OCR_WIDTH = 5000   # practically no limit: formulas can be long lines (height decides)
+
+# Tiny images (e.g. a 17x54 px "4/3") are often misread by math OCR, and a wrong value is worse
+# than a missing one. For them, a result is accepted only if it looks like a simple formula.
+TINY_HEIGHT = 60
+SIMPLE_PART = r"(?:-?\s*(?:\d+(?:\.\d+)?|[a-z]|\\(?:sin|cos|tan|sec|csc|cot|ln|log|pi|theta|sqrt\{[0-9a-z]+\}))\s*)+"
+SIMPLE_FORMULA = re.compile(rf"^(?:\\frac\{{{SIMPLE_PART}\}}\{{{SIMPLE_PART}\}}|{SIMPLE_PART})$")
+
+# Commands that math OCR produces when it misreads an image; they don't appear in AP math/physics.
+SUSPICIOUS = re.compile(
+    r"\\(?:phantom|vphantom|hphantom|mathcal|cal|not|frown|smile|slash|Upsilon|wp|aleph|natural|flat|sharp"
+    r"|clubsuit|spadesuit|heartsuit|diamondsuit|dagger|ddagger|mho|daleth|beth|gimel)(?![a-zA-Z])"
+)
+
+BLANK_RUN = re.compile(r"(?:\s*(?:\\quad|\\qquad|\\;)){6,}")   # 6+ spaces in a row: OCR read nothing
+
+
+@dataclass
+class FormulaStats:
+    images: int = 0          # inline formula images found
+    from_alt: int = 0
+    from_name: int = 0
+    from_ocr: int = 0
+    cached: int = 0          # of the above, how many came from the cache
+    failed: int = 0          # left as image (OCR unavailable or failed)
+    rejected: int = 0        # OCR result looked wrong: left as image
+
+    def summary(self) -> str:
+        return (f"{self.images} formula images: {self.from_alt} from alt text, {self.from_name} from file names, "
+                f"{self.from_ocr} by OCR ({self.cached} cached), "
+                f"{self.failed} left as image ({self.rejected} of them because the OCR result looked wrong)")
+
+
+@contextmanager
+def epub_with_formulas(epub_path: Path, use_ocr: bool = True):
+    """Yield (temporary EPUB path, stats). The temporary file is deleted afterwards."""
+    cache_file = epub_path.parent / CACHE_FOLDER / f"{epub_path.stem}.json"
+    cache = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
+    stats = FormulaStats()
+    ocr = _MathOCR() if use_ocr else None
+
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(epub_path) as source:
+        temp_epub = Path(tmp) / epub_path.name
+        with zipfile.ZipFile(temp_epub, "w") as target:
+            for info in source.infolist():
+                data = source.read(info.filename)
+                if info.filename.lower().endswith((".xhtml", ".html", ".htm")):
+                    text = data.decode("utf-8", errors="ignore")
+                    folder = info.filename.rsplit("/", 1)[0] if "/" in info.filename else ""
+                    text = _replace_scripts(text)
+                    text = _replace_images(text, folder, source, cache, stats, ocr)
+                    data = text.encode("utf-8")
+                # Write with a NEW ZipInfo: writestr() modifies the ZipInfo it gets, and reusing the
+                # source's would corrupt later reads from the source (e.g. images for OCR).
+                # "mimetype" must stay uncompressed (EPUB rule), so each entry keeps its compression.
+                new_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                new_info.compress_type = info.compress_type
+                new_info.external_attr = info.external_attr
+                target.writestr(new_info, data)
+
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+        yield temp_epub, stats
+
+
+def _replace_images(page: str, folder: str, epub: zipfile.ZipFile, cache: dict, stats: FormulaStats, ocr) -> str:
+    out, last_end, previous = [], 0, None   # previous = (src, end) of the last replaced image
+    for match in IMG_TAG.finditer(page):
+        attrs = dict(ATTR.findall(match.group(0)))
+        src = attrs.get("src", "")
+        if not src or not _looks_inline(page, match.start(), attrs):
+            continue
+        out.append(page[last_end:match.start()])
+        last_end = match.end()
+
+        # Many EPUBs repeat the same image twice in a row (one per reading system): keep one.
+        between = page[previous[1]:match.start()] if previous else ""
+        if previous and previous[0] == src and len(re.sub(r"<[^>]+>|\s", "", between)) == 0:
+            continue
+        previous = (src, match.end())
+
+        stats.images += 1
+        text = _formula_text(src, attrs, folder, epub, cache, stats, ocr)
+        if text is None:
+            stats.failed += 1
+            out.append(match.group(0))             # keep the image
+            continue
+        if _inside_tag(page, match.start(), "sup"):          # exponent: 5x + "4/3" -> 5x^(4/3)
+            text = "^" + (f"({text})" if len(text) > 1 else text)
+        else:
+            text = f" {text} "
+        out.append(html.escape(text))
+    out.append(page[last_end:])
+    return "".join(out)
+
+
+# A text superscript/subscript (no images, links or nested scripts inside): "5<sup>3</sup><sup>x</sup>".
+SCRIPT_TAG = re.compile(r"<(sup|sub)\b[^>]*>((?:(?!<(?:img|a|sup|sub)\b|</(?:sup|sub)>).)*)</\1>", re.S | re.I)
+SCRIPT_FUNCTIONS = re.compile(r"\b(sin|cos|tan|sec|csc|cot|ln|log)\b")
+
+
+def _replace_scripts(page: str) -> str:
+    """Text superscripts/subscripts -> LaTeX, joining adjacent ones: "5<sup>3</sup><sup>x</sup>" -> "5$^{3x}$".
+    (PyMuPDF keeps only the characters, so 5³ˣ would otherwise become "53x".)"""
+    out, last_end, run = [], 0, None        # run = [kind, texts, start, end] of adjacent tags
+    def flush():
+        if run:
+            out.append(page[last_end:run[2]])
+            body = _script_latex("".join(run[1]))
+            out.append(html.escape(f"$^{{{body}}}$" if run[0] == "sup" else f"$_{{{body}}}$") if body else "")
+    for m in SCRIPT_TAG.finditer(page):
+        kind = m.group(1).lower()
+        text = html.unescape(re.sub(r"<[^>]+>", "", m.group(2)))
+        if run and run[0] == kind and not page[run[3]:m.start()].strip():
+            run[1].append((" " if page[run[3]:m.start()] else "") + text)
+            run[3] = m.end()
+            continue
+        flush()
+        if run:
+            last_end = run[3]
+        run = [kind, [text], m.start(), m.end()]
+    flush()
+    if run:
+        last_end = run[3]
+    out.append(page[last_end:])
+    return "".join(out)
+
+
+def _script_latex(text: str) -> str:
+    text = re.sub(r"([\\{}$%#&_^])", r"\\\1", text.strip())
+    text = SCRIPT_FUNCTIONS.sub(lambda m: f"\\{m.group(1)} ", text)
+    return re.sub(r"\s+", "\\,", text.strip())
+
+
+def _formula_text(src, attrs, folder, epub, cache, stats, ocr) -> str | None:
+    alt = attrs.get("alt", "").strip()
+    if alt:
+        stats.from_alt += 1
+        return alt
+    name_text = _from_file_name(src)
+    if name_text:
+        stats.from_name += 1
+        return name_text
+    image_bytes = _read_image(epub, folder, src)
+    if src in cache:
+        latex, from_cache = cache[src].strip("$"), True
+    else:
+        if ocr is None or not ocr.available or image_bytes is None:
+            return None
+        latex, from_cache = ocr.read(image_bytes, MAX_OCR_WIDTH, MAX_OCR_HEIGHT), False
+        if not latex:
+            return None
+        cache[src] = f"${latex}$"          # cache every result: the check below can change without re-running OCR
+    # Every OCR result (new or cached) must pass the plausibility check, otherwise the image stays.
+    if not plausible_latex(latex, tiny=_is_tiny(image_bytes)):
+        stats.rejected += 1
+        return None
+    stats.from_ocr += 1
+    stats.cached += from_cache
+    return f"${latex}$"
+
+
+def plausible_latex(latex: str, tiny: bool = False) -> bool:
+    """Does an OCR result look like a real formula? (wrong text is worse than missing text)"""
+    if tiny:                                       # tiny images: only simple formulas are trusted
+        return bool(SIMPLE_FORMULA.match(latex.replace("\\,", " ")))
+    if SUSPICIOUS.search(latex) or BLANK_RUN.search(latex):
+        return False
+    if latex.count("{") != latex.count("}"):
+        return False
+    if len(re.findall(r"\\left(?![a-zA-Z])", latex)) != len(re.findall(r"\\right(?![a-zA-Z])", latex)):
+        return False
+    if latex.count("\\langle") != latex.count("\\rangle"):
+        return False
+    if "\\displaystyle" in latex[1:] and not latex.lstrip().startswith(("\\displaystyle", "{\\displaystyle")):
+        return False                               # \displaystyle in the middle of a formula: OCR noise
+    return True
+
+
+def _is_tiny(image_bytes: bytes | None) -> bool:
+    if image_bytes is None:
+        return False
+    try:
+        from PIL import Image
+        return Image.open(io.BytesIO(image_bytes)).height <= TINY_HEIGHT
+    except Exception:
+        return False
+
+
+def _from_file_name(src: str) -> str | None:
+    """'images/Prin_..._epub3_40by3_r1.jpg' -> '40/3'; with a Greek letter, LaTeX: 'piby4' -> '$\\frac{\\pi}{4}$'."""
+    stem = src.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    for token in reversed(stem.split("_")):
+        m = NAME_FRACTION.match(token)
+        if m and MATH_WORDS.search(token):
+            top, bottom = m.group(1), m.group(2)
+            if GREEK.search(token):
+                bottom = re.sub(r"(?<=\d)a$", "", bottom)          # "piby6a": "a" marks a second copy
+                greek = lambda part: GREEK.sub(lambda g: f"\\{g.group(0)} ", part).replace(" }", "}").strip()
+                return f"$\\frac{{{greek(top)}}}{{{greek(bottom)}}}$"
+            return f"{top}/{bottom}"
+    return None
+
+
+def _looks_inline(page: str, pos: int, attrs: dict) -> bool:
+    css = attrs.get("class", "")
+    if FIGURE_CLASS_HINT.search(css):
+        return False
+    height = attrs.get("height", "")
+    if INLINE_CLASS_HINT.search(css) or (height.isdigit() and int(height) <= 60):
+        return True
+    return _inside_tag(page, pos, "sup") or _inside_tag(page, pos, "sub") or _inside_tag(page, pos, "td")
+
+
+def _inside_tag(page: str, pos: int, tag: str) -> bool:
+    """True if `pos` is inside an open <tag> (simple look-back, good enough for inline markup)."""
+    before = page[max(0, pos - 2000):pos].lower()
+    return before.rfind(f"<{tag}") > before.rfind(f"</{tag}>")
+
+
+def _read_image(epub: zipfile.ZipFile, folder: str, src: str) -> bytes | None:
+    path = src if not folder else f"{folder}/{src}"
+    parts = []
+    for part in path.split("/"):                 # resolve "../"
+        if part == "..":
+            if parts: parts.pop()
+        elif part not in ("", "."):
+            parts.append(part)
+    try:
+        return epub.read("/".join(parts))
+    except KeyError:
+        return None
+
+
+class _MathOCR:
+    """Lazy wrapper around pix2tex; `available` is False if it is not installed."""
+
+    def __init__(self):
+        self._model = None
+        self.available = True
+        self._warned = False
+
+    def read(self, image_bytes: bytes, max_width: int, max_height: int) -> str | None:
+        if self._model is None and not self._load():
+            return None
+        from PIL import Image
+        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        if image.width > max_width or image.height > max_height:
+            return None                            # too big: a figure, not an inline formula
+        try:
+            return self._model(image).strip() or None
+        except Exception:
+            return None
+
+    def _load(self) -> bool:
+        try:
+            from pix2tex.cli import LatexOCR
+            self._model = LatexOCR()
+            return True
+        except ImportError:
+            message = 'pix2tex is not installed. Run: pip install -e ".[formulas]"'
+        except Exception as error:                 # e.g. the model could not be downloaded
+            message = f"could not load pix2tex ({type(error).__name__}: {error})"
+        if not self._warned:
+            print(f"   ⚠ Formula OCR skipped: {message}")
+            self._warned = True
+        self.available = False
+        return False

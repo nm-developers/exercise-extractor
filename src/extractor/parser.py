@@ -25,6 +25,9 @@ PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v|[il|]{1,3})\s*(?:[:,\]].*)?$
 # "SECTION I, Part B": a sub-part of the same section; its numbering continues (29, 30...).
 SUBPART_LABEL = re.compile(r",\s*part\s+[a-z]\b", re.IGNORECASE)
 
+# Marker that pdf_reader puts where an image appears: "[[IMG:p27_1]]".
+IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)(:inline)?\]\]$")   # ":inline" = formula-sized image
+
 # Headings in answer sections after which the numbering starts again at 1.
 RESTART_HEADING = re.compile(r"^(answer key|explanations)$", re.IGNORECASE)
 
@@ -54,6 +57,9 @@ class _State:
         self.context_lines: list[str] = []
         self.context_range: tuple[int, int] | None = None
         self.collecting_context = False
+        self.context_images: list[str] = []    # images inside a "Questions X and Y refer to..." block
+        self.pending_images: list[str] = []    # images waiting for the next exercise
+        self.images_to_current = False
 
     @property
     def part_id(self) -> int:
@@ -75,9 +81,13 @@ class _State:
         return previous[-1] + 1 if previous else 1
 
 
-def parse_section(pages: list[tuple[int, str]]) -> list[Exercise]:
-    """Split the pages of one exercise section into Exercise objects."""
+def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False) -> list[Exercise]:
+    """Split the pages of one exercise section into Exercise objects.
+
+    images_to_current=True (used for answers): an image always belongs to the item it appears in.
+    """
     s = _State()
+    s.images_to_current = images_to_current
 
     for page_number, text in pages:
         for raw_line in text.splitlines():
@@ -90,6 +100,25 @@ def parse_section(pages: list[tuple[int, str]]) -> list[Exercise]:
 
 
 def _handle_line(s: _State, line: str, page_number: int) -> None:
+    # 0. An image. It belongs to the shared context, to the current exercise (if it appears
+    #    in the question text), or to the NEXT exercise (if it appears after the current one's
+    #    options: figures usually come right before their question, "...in the figure above").
+    if m := IMAGE_MARKER.match(line):
+        if s.collecting_context:
+            s.context_images.append(m.group(1))
+        elif s.current is not None and (s.current_choice is None or s.images_to_current or m.group(2)
+                                        or not s.current.choices[s.current_choice].strip()):
+            # (a formula-sized image after an option letter, or an option with no text, is that option)
+            s.current.images.append(m.group(1))
+            marker = f"[[IMG:{m.group(1)}]]"   # keep the image's position in the text
+            if s.current_choice:
+                s.current.choices[s.current_choice] += f" {marker}"
+            else:
+                s.current.text += f"\n{marker}"
+        else:
+            s.pending_images.append(m.group(1))
+        return
+
     # 1. New part ("Section I: Multiple Choice") -> numbering restarts.
     if m := PART_HEADING.match(line):
         numeral = _roman(m.group(1))
@@ -97,6 +126,7 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
             return  # "SECTION I, Part B" right after Section I: same section, numbering continues
         s.finish_current()
         s.collecting_context = False
+        s.pending_images = []                  # images before a section heading are not exercise figures
         s.parts.append((numeral, line))
         return
 
@@ -113,6 +143,7 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
         s.finish_current()
         s.context_range = (int(m.group(1)), int(m.group(2)))
         s.context_lines = [line]
+        s.context_images = []
         s.collecting_context = True
         return
 
@@ -131,7 +162,10 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
             if s.context_range and s.context_range[0] <= number <= s.context_range[1]:
                 context = _clean(" ".join(s.context_lines))
             part = s.parts[s.part_id][1] if s.parts else ""
-            s.current = Exercise(number=number, text=rest, part=part, page=page_number, context=context)
+            images = (list(s.context_images) if context else []) + s.pending_images
+            s.pending_images = []
+            s.current = Exercise(number=number, text=rest, part=part, page=page_number, context=context,
+                                 images=images)
             return
 
     # 4. Lines of a shared-context block.

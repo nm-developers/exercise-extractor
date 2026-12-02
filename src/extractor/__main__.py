@@ -6,6 +6,7 @@ Usage:
     python -m extractor raw_data -o my_output    # choose the output folder
     python -m extractor raw_data --skip-existing # skip books whose .json is already in the output folder
     python -m extractor raw_data --ocr           # OCR scanned PDFs first (saved as "<name> (OCR).pdf")
+    python -m extractor raw_data --formulas      # EPUBs: turn inline formula images into text
 
 Every run ALSO saves a copy of all results in RAW_COPY_DIR ("exercises/raw_exercises"),
 whatever output folder is chosen.
@@ -13,9 +14,10 @@ whatever output folder is chosen.
 
 import argparse
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
-from extractor import answers, exporter, ocr, parser, pdf_reader
+from extractor import answers, exporter, formulas, ocr, parser, pdf_reader
 
 # File types the extractor can read (PyMuPDF opens both).
 SUPPORTED_EXTENSIONS = {".pdf", ".epub"}
@@ -24,10 +26,24 @@ SUPPORTED_EXTENSIONS = {".pdf", ".epub"}
 RAW_COPY_DIR = Path("exercises") / "raw_exercises"
 
 
-def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False) -> bool:
+def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False, use_formulas: bool = False) -> bool:
     """Extract one book. Returns True if results were saved, False if it was skipped."""
-    print(f"\n📘 {book_path.name}")
+    with ExitStack() as stack:
+        if use_formulas and book_path.suffix.lower() == ".epub":
+            print(f"\n📘 {book_path.name}\n   🧮 Converting formula images to text (OCR can take a while the first time)...")
+            temp_epub, stats = stack.enter_context(formulas.epub_with_formulas(book_path))
+            print(f"   {stats.summary()}")
+            return _process(book_path, out_dirs, use_ocr, source=temp_epub, announce=False)
+        return _process(book_path, out_dirs, use_ocr)
+
+
+def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path | None = None,
+             announce: bool = True) -> bool:
+    """`book_path` names the book; `source` is the file actually read (a temporary EPUB with formulas)."""
+    if announce:
+        print(f"\n📘 {book_path.name}")
     name = ocr.result_name(book_path)          # results keep the original book's name
+    source = source or book_path
 
     if book_path.suffix.lower() == ".epub":
         print("   EPUB (text-based; page numbers depend on PyMuPDF's layout, not a printed edition)")
@@ -41,7 +57,7 @@ def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False) -
         print(f"   🔎 Scanned PDF — running OCR (this can take several minutes)...")
         ocr.run_ocr(book_path, target)
         print(f"   ✔ OCR done, saved as: {target.name}")
-        book_path, book_type = target, pdf_reader.SCANNED_OCR
+        book_path, source, book_type = target, target, pdf_reader.SCANNED_OCR
 
     if book_type == pdf_reader.SCANNED:
         print("   ⚠ Scanned PDF (images only, no text) — run with --ocr to process it. Skipped.")
@@ -53,29 +69,38 @@ def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False) -
     elif book_path.suffix.lower() == ".pdf":
         print("   Digital PDF (real text)")
 
-    sections = pdf_reader.find_exercise_sections(book_path)
+    sections = pdf_reader.find_exercise_sections(source)
     if not sections:
         print("   ⚠ No exercise sections found in the table of contents. Skipped.")
         return False
 
+    images: dict[str, bytes] = {}             # figures found in the exercise pages, by id
     for section in sections:
-        pages = pdf_reader.read_pages(book_path, section.start_page, section.end_page)
-        section.exercises = parser.parse_section(pages)
+        pages = pdf_reader.read_pages(source, section.start_page, section.end_page, images=images,
+                                      min_width=40, min_height=15)
+        section.exercises = parser.parse_section(pdf_reader.from_title(pages, section.title))
         print(f"   {section.title:<40} pages {section.start_page:>3}–{section.end_page:<3} → {len(section.exercises)} exercises")
 
     # Answers: read every solutions section and attach the answers to the exercises.
     all_answers: answers.Answers = {}
-    for section in pdf_reader.find_answer_sections(book_path):
-        pages = pdf_reader.read_pages(book_path, section.start_page, section.end_page)
+    for section in pdf_reader.find_answer_sections(source):
+        # Images in explanations: lower size limit, so formula lines that stayed images are kept too.
+        pages = pdf_reader.read_pages(source, section.start_page, section.end_page, images=images,
+                                      min_width=80, min_height=15, id_prefix="a")
+        pages = pdf_reader.from_title(pages, section.title)
         for key, items in answers.parse_answers(pages, section.title).items():
             all_answers.setdefault(key, {}).update(items)
     matched = answers.attach_answers(sections, all_answers)
 
     for out_dir in out_dirs:
+        exporter.save_images(sections, images, out_dir, name)
+    exporter.image_paths(sections, name)
+    for out_dir in out_dirs:
         exporter.save_json(sections, out_dir / f"{name}.json")
         exporter.save_txt(sections, out_dir / f"{name}.txt")
     total = sum(len(s.exercises) for s in sections)
-    print(f"   ✅ {total} exercises saved ({matched} with answers)")
+    with_images = sum(1 for s in sections for ex in s.exercises if ex.images or ex.explanation_images)
+    print(f"   ✅ {total} exercises saved ({matched} with answers, {with_images} with images)")
     return True
 
 
@@ -93,6 +118,12 @@ def main() -> None:
         action="store_true",
         help='OCR scanned PDFs before extracting them; the result is saved as "<name> (OCR).pdf" and reused later '
              "(needs OCRmyPDF, Tesseract and Ghostscript)",
+    )
+    arg_parser.add_argument(
+        "--formulas",
+        action="store_true",
+        help="EPUBs: replace inline formula images with text (alt text, file name, or math OCR with pix2tex); "
+             "results are cached per book",
     )
     args = arg_parser.parse_args()
 
@@ -132,7 +163,7 @@ def main() -> None:
             already_done.append(book)
             continue
         try:
-            if not process_book(book, out_dirs, use_ocr=args.ocr):
+            if not process_book(book, out_dirs, use_ocr=args.ocr, use_formulas=args.formulas):
                 nothing_found.append(book)
         except KeyboardInterrupt:
             raise
