@@ -35,7 +35,8 @@ FIGURE_CLASS_HINT = re.compile(r"fig|graph|chart|diagram|cover|logo|photo", re.I
 
 # Formula described by a file-name token: "40by3", "-1by2", "cosxbysiny".
 NAME_FRACTION = re.compile(r"^(-?[a-z0-9.]{1,10})by(-?[a-z0-9.]{1,10})$", re.IGNORECASE)
-MATH_WORDS = re.compile(r"sin|cos|tan|sec|csc|cot|ln|log|pi|sqrt|\d", re.IGNORECASE)
+MATH_WORDS = re.compile(r"sin|cos|tan|sec|csc|cot|ln|log|pi|theta|sqrt|\d", re.IGNORECASE)
+GREEK = re.compile(r"theta|alpha|beta|gamma|delta|lambda|sigma|omega|phi|pi")   # in file names: "piby4"
 
 MAX_OCR_HEIGHT = 160   # pixels: taller images are treated as figures, not inline formulas
 MAX_OCR_WIDTH = 5000   # practically no limit: formulas can be long lines (height decides)
@@ -51,6 +52,8 @@ SUSPICIOUS = re.compile(
     r"\\(?:phantom|vphantom|hphantom|mathcal|cal|not|frown|smile|slash|Upsilon|wp|aleph|natural|flat|sharp"
     r"|clubsuit|spadesuit|heartsuit|diamondsuit|dagger|ddagger|mho|daleth|beth|gimel)(?![a-zA-Z])"
 )
+
+BLANK_RUN = re.compile(r"(?:\s*(?:\\quad|\\qquad|\\;)){6,}")   # 6+ spaces in a row: OCR read nothing
 
 
 @dataclass
@@ -85,6 +88,7 @@ def epub_with_formulas(epub_path: Path, use_ocr: bool = True):
                 if info.filename.lower().endswith((".xhtml", ".html", ".htm")):
                     text = data.decode("utf-8", errors="ignore")
                     folder = info.filename.rsplit("/", 1)[0] if "/" in info.filename else ""
+                    text = _replace_scripts(text)
                     text = _replace_images(text, folder, source, cache, stats, ocr)
                     data = text.encode("utf-8")
                 # Write with a NEW ZipInfo: writestr() modifies the ZipInfo it gets, and reusing the
@@ -131,6 +135,44 @@ def _replace_images(page: str, folder: str, epub: zipfile.ZipFile, cache: dict, 
     return "".join(out)
 
 
+# A text superscript/subscript (no images, links or nested scripts inside): "5<sup>3</sup><sup>x</sup>".
+SCRIPT_TAG = re.compile(r"<(sup|sub)\b[^>]*>((?:(?!<(?:img|a|sup|sub)\b|</(?:sup|sub)>).)*)</\1>", re.S | re.I)
+SCRIPT_FUNCTIONS = re.compile(r"\b(sin|cos|tan|sec|csc|cot|ln|log)\b")
+
+
+def _replace_scripts(page: str) -> str:
+    """Text superscripts/subscripts -> LaTeX, joining adjacent ones: "5<sup>3</sup><sup>x</sup>" -> "5$^{3x}$".
+    (PyMuPDF keeps only the characters, so 5³ˣ would otherwise become "53x".)"""
+    out, last_end, run = [], 0, None        # run = [kind, texts, start, end] of adjacent tags
+    def flush():
+        if run:
+            out.append(page[last_end:run[2]])
+            body = _script_latex("".join(run[1]))
+            out.append(html.escape(f"$^{{{body}}}$" if run[0] == "sup" else f"$_{{{body}}}$") if body else "")
+    for m in SCRIPT_TAG.finditer(page):
+        kind = m.group(1).lower()
+        text = html.unescape(re.sub(r"<[^>]+>", "", m.group(2)))
+        if run and run[0] == kind and not page[run[3]:m.start()].strip():
+            run[1].append((" " if page[run[3]:m.start()] else "") + text)
+            run[3] = m.end()
+            continue
+        flush()
+        if run:
+            last_end = run[3]
+        run = [kind, [text], m.start(), m.end()]
+    flush()
+    if run:
+        last_end = run[3]
+    out.append(page[last_end:])
+    return "".join(out)
+
+
+def _script_latex(text: str) -> str:
+    text = re.sub(r"([\\{}$%#&_^])", r"\\\1", text.strip())
+    text = SCRIPT_FUNCTIONS.sub(lambda m: f"\\{m.group(1)} ", text)
+    return re.sub(r"\s+", "\\,", text.strip())
+
+
 def _formula_text(src, attrs, folder, epub, cache, stats, ocr) -> str | None:
     alt = attrs.get("alt", "").strip()
     if alt:
@@ -163,7 +205,7 @@ def plausible_latex(latex: str, tiny: bool = False) -> bool:
     """Does an OCR result look like a real formula? (wrong text is worse than missing text)"""
     if tiny:                                       # tiny images: only simple formulas are trusted
         return bool(SIMPLE_FORMULA.match(latex.replace("\\,", " ")))
-    if SUSPICIOUS.search(latex):
+    if SUSPICIOUS.search(latex) or BLANK_RUN.search(latex):
         return False
     if latex.count("{") != latex.count("}"):
         return False
@@ -187,12 +229,17 @@ def _is_tiny(image_bytes: bytes | None) -> bool:
 
 
 def _from_file_name(src: str) -> str | None:
-    """'images/Prin_..._epub3_40by3_r1.jpg' -> '40/3'."""
+    """'images/Prin_..._epub3_40by3_r1.jpg' -> '40/3'; with a Greek letter, LaTeX: 'piby4' -> '$\\frac{\\pi}{4}$'."""
     stem = src.rsplit("/", 1)[-1].rsplit(".", 1)[0]
     for token in reversed(stem.split("_")):
         m = NAME_FRACTION.match(token)
         if m and MATH_WORDS.search(token):
-            return f"{m.group(1)}/{m.group(2)}"
+            top, bottom = m.group(1), m.group(2)
+            if GREEK.search(token):
+                bottom = re.sub(r"(?<=\d)a$", "", bottom)          # "piby6a": "a" marks a second copy
+                greek = lambda part: GREEK.sub(lambda g: f"\\{g.group(0)} ", part).replace(" }", "}").strip()
+                return f"$\\frac{{{greek(top)}}}{{{greek(bottom)}}}$"
+            return f"{top}/{bottom}"
     return None
 
 

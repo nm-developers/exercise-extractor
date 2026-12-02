@@ -137,11 +137,11 @@ Many EPUBs store small formulas (fractions, exponents…) as images, so their te
 
 ### Figures
 
-Images in the exercise pages are saved as PNG files in `<output>/<book>_images/` and listed in each exercise's `"images"` field (paths relative to the `.json`); the viewer shows them under the question.
+Images in the exercise pages are saved as PNG files in `<output>/<book>_images/` and listed in each exercise's `"images"` field (paths relative to the `.json`); the viewer shows each one where it appears in the text (marked `[[IMG:id]]` in the text), or under the question for figures placed before it.
 
 - A figure is attached to the exercise whose text it appears in, or — if it appears after an exercise's answer options — to the **next** exercise (figures usually come right before their question, "…in the figure above"). Figures inside a shared-context block ("Questions 5 and 6 refer to…") go to all those questions.
 - Images inside **explanations** are saved too (`"explanation_images"`) and shown in the explanation at the place where they appear in the book — e.g. formula lines that formula OCR could not convert.
-- Small images are ignored (in questions: under 60 pt; in explanations: under 80 × 15 pt), as are full-page scan backgrounds.
+- Small images are ignored (in questions: under 40 × 15 pt; in explanations: under 80 × 15 pt), as are full-page scan backgrounds.
 - When the same figure appears twice in a row (EPUBs often contain two sizes), only one copy is kept — the larger one, unless it is cut by the page edge.
 
 ### Errors

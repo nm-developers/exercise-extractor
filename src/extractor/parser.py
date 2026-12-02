@@ -26,7 +26,7 @@ PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v|[il|]{1,3})\s*(?:[:,\]].*)?$
 SUBPART_LABEL = re.compile(r",\s*part\s+[a-z]\b", re.IGNORECASE)
 
 # Marker that pdf_reader puts where an image appears: "[[IMG:p27_1]]".
-IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)\]\]$")
+IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)(:inline)?\]\]$")   # ":inline" = formula-sized image
 
 # Headings in answer sections after which the numbering starts again at 1.
 RESTART_HEADING = re.compile(r"^(answer key|explanations)$", re.IGNORECASE)
@@ -106,13 +106,15 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
     if m := IMAGE_MARKER.match(line):
         if s.collecting_context:
             s.context_images.append(m.group(1))
-        elif s.current is not None and (s.current_choice is None or s.images_to_current):
+        elif s.current is not None and (s.current_choice is None or s.images_to_current or m.group(2)
+                                        or not s.current.choices[s.current_choice].strip()):
+            # (a formula-sized image after an option letter, or an option with no text, is that option)
             s.current.images.append(m.group(1))
-            if s.images_to_current:            # answers: keep the image's position in the text
-                if s.current_choice:
-                    s.current.choices[s.current_choice] += f" {line}"
-                else:
-                    s.current.text += f"\n{line}"
+            marker = f"[[IMG:{m.group(1)}]]"   # keep the image's position in the text
+            if s.current_choice:
+                s.current.choices[s.current_choice] += f" {marker}"
+            else:
+                s.current.text += f"\n{marker}"
         else:
             s.pending_images.append(m.group(1))
         return
