@@ -34,6 +34,9 @@ INLINE_CLASS_HINT = re.compile(r"frac|squeeze|inline|math|equat|formula", re.IGN
 FIGURE_CLASS_HINT = re.compile(r"fig|graph|chart|diagram|cover|logo|photo", re.IGNORECASE)
 
 # Formula described by a file-name token: "40by3", "-1by2", "cosxbysiny".
+# Square roots in file names: "root2" = √2, "root2x" = √(2x), "root13by2" = √(13/2), "4byroot3" = 4/√3.
+NAME_ROOT = re.compile(r"^root([0-9]*[a-z]?)(?:by([0-9]*[a-z]?))?$", re.IGNORECASE)
+NAME_OVER_ROOT = re.compile(r"^([0-9]*[a-z]?)byroot([0-9]*[a-z]?)$", re.IGNORECASE)
 NAME_FRACTION = re.compile(r"^(-?[a-z0-9.]{1,10})by(-?[a-z0-9.]{1,10})$", re.IGNORECASE)
 MATH_WORDS = re.compile(r"sin|cos|tan|sec|csc|cot|ln|log|pi|theta|sqrt|\d", re.IGNORECASE)
 GREEK = re.compile(r"theta|alpha|beta|gamma|delta|lambda|sigma|omega|phi|pi")   # in file names: "piby4"
@@ -50,9 +53,12 @@ SIMPLE_FORMULA = re.compile(rf"^(?:\\frac\{{{SIMPLE_PART}\}}\{{{SIMPLE_PART}\}}|
 # Commands that math OCR produces when it misreads an image; they don't appear in AP math/physics.
 SUSPICIOUS = re.compile(
     r"\\(?:phantom|vphantom|hphantom|mathcal|cal|not|frown|smile|slash|Upsilon|wp|aleph|natural|flat|sharp"
-    r"|clubsuit|spadesuit|heartsuit|diamondsuit|dagger|ddagger|mho|daleth|beth|gimel)(?![a-zA-Z])"
+    r"|clubsuit|spadesuit|heartsuit|diamondsuit|dagger|ddagger|mho|daleth|beth|gimel|mathbb|mathfrak|lceil|rceil|lfloor|rfloor|circ)(?![a-zA-Z])"
 )
 
+EMPTY_ACCENT = re.compile(r"\\(?:widehat|hat|tilde|widetilde|bar|overline|underline|vec|dot|ddot|check"
+                          r"|breve|acute|grave|overrightarrow)\s*\{\s*\}")    # an accent over nothing
+LINE_BREAK = re.compile(r"\\\\(?![a-zA-Z])")   # "\\": a formula within a line of text has none
 BLANK_RUN = re.compile(r"(?:\s*(?:\\quad|\\qquad|\\;)){6,}")   # 6+ spaces in a row: OCR read nothing
 
 
@@ -146,7 +152,7 @@ def _replace_scripts(page: str) -> str:
     out, last_end, run = [], 0, None        # run = [kind, texts, start, end] of adjacent tags
     def flush():
         if run:
-            out.append(page[last_end:run[2]])
+            out.append(page[last_end:run[2]].rstrip(" \t\n"))   # "a <sup>f(x)</sup>": no gap before it
             body = _script_latex("".join(run[1]))
             out.append(html.escape(f"$^{{{body}}}$" if run[0] == "sup" else f"$_{{{body}}}$") if body else "")
     for m in SCRIPT_TAG.finditer(page):
@@ -205,7 +211,8 @@ def plausible_latex(latex: str, tiny: bool = False) -> bool:
     """Does an OCR result look like a real formula? (wrong text is worse than missing text)"""
     if tiny:                                       # tiny images: only simple formulas are trusted
         return bool(SIMPLE_FORMULA.match(latex.replace("\\,", " ")))
-    if SUSPICIOUS.search(latex) or BLANK_RUN.search(latex):
+    if (SUSPICIOUS.search(latex) or BLANK_RUN.search(latex) or EMPTY_ACCENT.search(latex)
+            or LINE_BREAK.search(latex)):
         return False
     if latex.count("{") != latex.count("}"):
         return False
@@ -229,9 +236,15 @@ def _is_tiny(image_bytes: bytes | None) -> bool:
 
 
 def _from_file_name(src: str) -> str | None:
-    """'images/Prin_..._epub3_40by3_r1.jpg' -> '40/3'; with a Greek letter, LaTeX: 'piby4' -> '$\\frac{\\pi}{4}$'."""
+    """'images/Prin_..._epub3_40by3_r1.jpg' -> '40/3'; with a Greek letter or a root, LaTeX:
+    'piby4' -> '$\\frac{\\pi}{4}$', 'root13by2' -> '$\\sqrt{\\frac{13}{2}}$'."""
     stem = src.rsplit("/", 1)[-1].rsplit(".", 1)[0]
     for token in reversed(stem.split("_")):
+        if (m := NAME_ROOT.match(token)) and m.group(1):
+            inside = f"\\frac{{{m.group(1)}}}{{{m.group(2)}}}" if m.group(2) else m.group(1)
+            return f"$\\sqrt{{{inside}}}$"
+        if (m := NAME_OVER_ROOT.match(token)) and m.group(1) and m.group(2):
+            return f"$\\frac{{{m.group(1)}}}{{\\sqrt{{{m.group(2)}}}}}$"
         m = NAME_FRACTION.match(token)
         if m and MATH_WORDS.search(token):
             top, bottom = m.group(1), m.group(2)

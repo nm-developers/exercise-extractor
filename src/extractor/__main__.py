@@ -77,7 +77,7 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     images: dict[str, bytes] = {}             # figures found in the exercise pages, by id
     for section in sections:
         pages = pdf_reader.read_pages(source, section.start_page, section.end_page, images=images,
-                                      min_width=40, min_height=15)
+                                      min_width=20, min_height=15)
         section.exercises = parser.parse_section(pdf_reader.from_title(pages, section.title))
         print(f"   {section.title:<40} pages {section.start_page:>3}–{section.end_page:<3} → {len(section.exercises)} exercises")
 
@@ -86,7 +86,7 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     for section in pdf_reader.find_answer_sections(source):
         # Images in explanations: lower size limit, so formula lines that stayed images are kept too.
         pages = pdf_reader.read_pages(source, section.start_page, section.end_page, images=images,
-                                      min_width=80, min_height=15, id_prefix="a")
+                                      min_width=20, min_height=15, id_prefix="a")
         pages = pdf_reader.from_title(pages, section.title)
         for key, items in answers.parse_answers(pages, section.title).items():
             all_answers.setdefault(key, {}).update(items)
