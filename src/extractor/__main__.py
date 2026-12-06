@@ -122,7 +122,7 @@ def main() -> None:
     arg_parser.add_argument(
         "--formulas",
         action="store_true",
-        help="EPUBs: replace inline formula images with text (alt text, file name, or math OCR with pix2tex); "
+        help="EPUBs: replace inline formula images with text (alt text, file name, or math OCR with Pix2Text-MFR); "
              "results are cached per book",
     )
     args = arg_parser.parse_args()
