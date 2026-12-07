@@ -4,14 +4,16 @@ Many EPUBs store small formulas (fractions, exponents...) as images, so their te
 For each inline formula image, the replacement text comes from, in order:
   1. the image's alt text, if it has one;
   2. its file name, if it describes the formula (e.g. "..._40by3_r1.jpg" -> "40/3");
-  3. math OCR with pix2tex (image -> LaTeX, e.g. "$\\frac{40}{3}$").
+  3. math OCR with Pix2Text-MFR (image -> LaTeX, e.g. "$\\frac{40}{3}$").
 Images that are not inline formulas (figures, graphs) are left alone.
 
 The original EPUB is never modified: a temporary copy with the images replaced is extracted
-and then deleted. Results are cached per book in "<book folder>/.formula_cache/<book>.json",
-so the slow OCR runs only once per image.
+and then deleted. OCR results are cached per book in
+"<book folder>/.formula_cache/<book>.pix2text.json", so the slow OCR runs only once per image.
+(The older "<book>.json" cache holds pix2tex results and is no longer used.)
 
-Math OCR requires:  pip install -e ".[formulas]"  (installs pix2tex and PyTorch).
+Math OCR requires:  pip install -e ".[formulas]"  (installs optimum[onnxruntime]; the
+Pix2Text-MFR model downloads automatically the first time).
 """
 
 import html
@@ -25,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CACHE_FOLDER = ".formula_cache"
+CACHE_SUFFIX = ".pix2text.json"      # one cache per OCR model: results of another model don't mix
+OCR_MODEL = "breezedeus/pix2text-mfr"
 
 IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 ATTR = re.compile(r'(\w[\w-]*)\s*=\s*"([^"]*)"')
@@ -34,6 +38,9 @@ INLINE_CLASS_HINT = re.compile(r"frac|squeeze|inline|math|equat|formula", re.IGN
 FIGURE_CLASS_HINT = re.compile(r"fig|graph|chart|diagram|cover|logo|photo", re.IGNORECASE)
 
 # Formula described by a file-name token: "40by3", "-1by2", "cosxbysiny".
+# Square roots in file names: "root2" = √2, "root2x" = √(2x), "root13by2" = √(13/2), "4byroot3" = 4/√3.
+NAME_ROOT = re.compile(r"^root([0-9]*[a-z]?)(?:by([0-9]*[a-z]?))?$", re.IGNORECASE)
+NAME_OVER_ROOT = re.compile(r"^([0-9]*[a-z]?)byroot([0-9]*[a-z]?)$", re.IGNORECASE)
 NAME_FRACTION = re.compile(r"^(-?[a-z0-9.]{1,10})by(-?[a-z0-9.]{1,10})$", re.IGNORECASE)
 MATH_WORDS = re.compile(r"sin|cos|tan|sec|csc|cot|ln|log|pi|theta|sqrt|\d", re.IGNORECASE)
 GREEK = re.compile(r"theta|alpha|beta|gamma|delta|lambda|sigma|omega|phi|pi")   # in file names: "piby4"
@@ -50,9 +57,23 @@ SIMPLE_FORMULA = re.compile(rf"^(?:\\frac\{{{SIMPLE_PART}\}}\{{{SIMPLE_PART}\}}|
 # Commands that math OCR produces when it misreads an image; they don't appear in AP math/physics.
 SUSPICIOUS = re.compile(
     r"\\(?:phantom|vphantom|hphantom|mathcal|cal|not|frown|smile|slash|Upsilon|wp|aleph|natural|flat|sharp"
-    r"|clubsuit|spadesuit|heartsuit|diamondsuit|dagger|ddagger|mho|daleth|beth|gimel)(?![a-zA-Z])"
+    r"|clubsuit|spadesuit|heartsuit|diamondsuit|dagger|ddagger|mho|daleth|beth|gimel|mathbb|mathfrak|lceil|rceil|lfloor|rfloor|circ|bigcap|bigcup|prod|coprod|lambda)(?![a-zA-Z])"
 )
 
+EMPTY_ACCENT = re.compile(r"\\(?:widehat|hat|tilde|widetilde|bar|overline|underline|vec|dot|ddot|check"
+                          r"|breve|acute|grave|overrightarrow)\s*\{\s*\}")    # an accent over nothing
+LINE_BREAK = re.compile(r"\\\\(?![a-zA-Z])")   # "\\": a formula within a line of text has none
+# Commands starting with "d": OCR often writes a bare "\d" ("\d x", "\dA"), which isn't a command.
+D_COMMAND = re.compile(r"\\(d[a-zA-Z]*)")
+KNOWN_D_COMMANDS = {"delta", "displaystyle", "div", "dot", "ddot", "dfrac", "det", "dim", "deg", "downarrow",
+                    "dots", "dotsc", "dotsb", "dotsm", "ddots", "dagger", "ddagger", "dag", "diamond", "doteq",
+                    "dashv", "dbinom", "digamma", "dotplus", "dashrightarrow", "dashleftarrow"}
+ASTERISK = re.compile(r"(?<!operatorname)\*")   # "^{*}", "e^{*}": a misread limit or x (not \operatorname*)
+BOLD = re.compile(r"\\(?:mathbf|boldsymbol|bf|textbf|pmb)(?![a-zA-Z])")   # AP formulas use no bold
+REAL_PART = re.compile(r"\\(?:Re|real|reals|Im|image)(?![a-zA-Z])")   # ℜ, ℑ: not used in AP math
+FONT_SIZE = re.compile(r"\\(?:tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)"
+                       r"(?![a-zA-Z])")                                # a real formula has no size commands
+QUOTE_PRIME = re.compile(r"'\s*\^\s*\{?\s*\\prime")              # "x^{'^{\prime}}": a misread exponent n
 BLANK_RUN = re.compile(r"(?:\s*(?:\\quad|\\qquad|\\;)){6,}")   # 6+ spaces in a row: OCR read nothing
 
 
@@ -75,7 +96,7 @@ class FormulaStats:
 @contextmanager
 def epub_with_formulas(epub_path: Path, use_ocr: bool = True):
     """Yield (temporary EPUB path, stats). The temporary file is deleted afterwards."""
-    cache_file = epub_path.parent / CACHE_FOLDER / f"{epub_path.stem}.json"
+    cache_file = epub_path.parent / CACHE_FOLDER / f"{epub_path.stem}{CACHE_SUFFIX}"
     cache = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
     stats = FormulaStats()
     ocr = _MathOCR() if use_ocr else None
@@ -135,31 +156,66 @@ def _replace_images(page: str, folder: str, epub: zipfile.ZipFile, cache: dict, 
     return "".join(out)
 
 
-# A text superscript/subscript (no images, links or nested scripts inside): "5<sup>3</sup><sup>x</sup>".
-SCRIPT_TAG = re.compile(r"<(sup|sub)\b[^>]*>((?:(?!<(?:img|a|sup|sub)\b|</(?:sup|sub)>).)*)</\1>", re.S | re.I)
+# Text superscripts/subscripts, possibly nested: "5<sup>3</sup><sup>x</sup>", "e<sup>−</sup><sup>t<sup>2</sup></sup>".
+SCRIPT_TAG = re.compile(r"<(/?)(sup|sub)\b[^>]*>", re.I)
 SCRIPT_FUNCTIONS = re.compile(r"\b(sin|cos|tan|sec|csc|cot|ln|log)\b")
+
+
+def _script_spans(fragment: str):
+    """Top-level <sup>/<sub> elements of the fragment: (start, end, kind, inner HTML)."""
+    depth, start, kind = 0, 0, ""
+    for m in SCRIPT_TAG.finditer(fragment):
+        if not m.group(1):                         # opening tag
+            if depth == 0:
+                start, kind, inner_start = m.start(), m.group(2).lower(), m.end()
+            depth += 1
+        elif depth:                                # closing tag
+            depth -= 1
+            if depth == 0:
+                yield start, m.end(), kind, fragment[inner_start:m.start()]
+
+
+def _inner_latex(inner: str) -> str | None:
+    """LaTeX for a script's content, nested scripts included ("t<sup>2</sup>" -> "t^{2}").
+    None if it contains an image or a link (left alone)."""
+    if re.search(r"<(?:img|a)\b", inner, re.I):
+        return None
+    parts, pos = [], 0
+    for start, end, kind, nested in _script_spans(inner):
+        body = _inner_latex(nested)
+        if body is None:
+            return None
+        parts += [_script_latex(_plain(inner[pos:start])), ("^{" if kind == "sup" else "_{") + body + "}"]
+        pos = end
+    parts.append(_script_latex(_plain(inner[pos:])))
+    return "".join(parts)
+
+
+def _plain(fragment: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", fragment))
 
 
 def _replace_scripts(page: str) -> str:
     """Text superscripts/subscripts -> LaTeX, joining adjacent ones: "5<sup>3</sup><sup>x</sup>" -> "5$^{3x}$".
     (PyMuPDF keeps only the characters, so 5³ˣ would otherwise become "53x".)"""
-    out, last_end, run = [], 0, None        # run = [kind, texts, start, end] of adjacent tags
+    out, last_end, run = [], 0, None        # run = [kind, bodies, start, end] of adjacent tags
     def flush():
         if run:
-            out.append(page[last_end:run[2]])
-            body = _script_latex("".join(run[1]))
+            out.append(page[last_end:run[2]].rstrip(" \t\n"))   # "a <sup>f(x)</sup>": no gap before it
+            body = "".join(run[1])
             out.append(html.escape(f"$^{{{body}}}$" if run[0] == "sup" else f"$_{{{body}}}$") if body else "")
-    for m in SCRIPT_TAG.finditer(page):
-        kind = m.group(1).lower()
-        text = html.unescape(re.sub(r"<[^>]+>", "", m.group(2)))
-        if run and run[0] == kind and not page[run[3]:m.start()].strip():
-            run[1].append((" " if page[run[3]:m.start()] else "") + text)
-            run[3] = m.end()
+    for start, end, kind, inner in _script_spans(page):
+        body = _inner_latex(inner)
+        if body is None:                    # image or link inside: leave this one alone
+            continue
+        if run and run[0] == kind and not page[run[3]:start].strip():
+            run[1].append(("\\," if page[run[3]:start] else "") + body)
+            run[3] = end
             continue
         flush()
         if run:
             last_end = run[3]
-        run = [kind, [text], m.start(), m.end()]
+        run = [kind, [body], start, end]
     flush()
     if run:
         last_end = run[3]
@@ -184,7 +240,7 @@ def _formula_text(src, attrs, folder, epub, cache, stats, ocr) -> str | None:
         return name_text
     image_bytes = _read_image(epub, folder, src)
     if src in cache:
-        latex, from_cache = cache[src].strip("$"), True
+        latex, from_cache = normalize_latex(cache[src].strip().strip("$")), True
     else:
         if ocr is None or not ocr.available or image_bytes is None:
             return None
@@ -205,7 +261,10 @@ def plausible_latex(latex: str, tiny: bool = False) -> bool:
     """Does an OCR result look like a real formula? (wrong text is worse than missing text)"""
     if tiny:                                       # tiny images: only simple formulas are trusted
         return bool(SIMPLE_FORMULA.match(latex.replace("\\,", " ")))
-    if SUSPICIOUS.search(latex) or BLANK_RUN.search(latex):
+    if (SUSPICIOUS.search(latex) or BLANK_RUN.search(latex) or EMPTY_ACCENT.search(latex)
+            or LINE_BREAK.search(latex) or ASTERISK.search(latex) or BOLD.search(latex)
+            or REAL_PART.search(latex) or FONT_SIZE.search(latex) or QUOTE_PRIME.search(latex)
+            or any(c not in KNOWN_D_COMMANDS for c in D_COMMAND.findall(latex))):
         return False
     if latex.count("{") != latex.count("}"):
         return False
@@ -229,9 +288,15 @@ def _is_tiny(image_bytes: bytes | None) -> bool:
 
 
 def _from_file_name(src: str) -> str | None:
-    """'images/Prin_..._epub3_40by3_r1.jpg' -> '40/3'; with a Greek letter, LaTeX: 'piby4' -> '$\\frac{\\pi}{4}$'."""
+    """'images/Prin_..._epub3_40by3_r1.jpg' -> '40/3'; with a Greek letter or a root, LaTeX:
+    'piby4' -> '$\\frac{\\pi}{4}$', 'root13by2' -> '$\\sqrt{\\frac{13}{2}}$'."""
     stem = src.rsplit("/", 1)[-1].rsplit(".", 1)[0]
     for token in reversed(stem.split("_")):
+        if (m := NAME_ROOT.match(token)) and m.group(1):
+            inside = f"\\frac{{{m.group(1)}}}{{{m.group(2)}}}" if m.group(2) else m.group(1)
+            return f"$\\sqrt{{{inside}}}$"
+        if (m := NAME_OVER_ROOT.match(token)) and m.group(1) and m.group(2):
+            return f"$\\frac{{{m.group(1)}}}{{\\sqrt{{{m.group(2)}}}}}$"
         m = NAME_FRACTION.match(token)
         if m and MATH_WORDS.search(token):
             top, bottom = m.group(1), m.group(2)
@@ -274,10 +339,11 @@ def _read_image(epub: zipfile.ZipFile, folder: str, src: str) -> bytes | None:
 
 
 class _MathOCR:
-    """Lazy wrapper around pix2tex; `available` is False if it is not installed."""
+    """Lazy wrapper around Pix2Text-MFR; `available` is False if it can't be loaded."""
 
     def __init__(self):
         self._model = None
+        self._processor = None
         self.available = True
         self._warned = False
 
@@ -285,25 +351,54 @@ class _MathOCR:
         if self._model is None and not self._load():
             return None
         from PIL import Image
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        image = Image.open(io.BytesIO(image_bytes))
         if image.width > max_width or image.height > max_height:
             return None                            # too big: a figure, not an inline formula
         try:
-            return self._model(image).strip() or None
+            pixel_values = self._processor(images=[on_square(image)], return_tensors="pt").pixel_values
+            ids = self._model.generate(pixel_values, max_new_tokens=256)
+            return normalize_latex(self._processor.batch_decode(ids, skip_special_tokens=True)[0]) or None
         except Exception:
             return None
 
     def _load(self) -> bool:
         try:
-            from pix2tex.cli import LatexOCR
-            self._model = LatexOCR()
+            from transformers import TrOCRProcessor
+            from optimum.onnxruntime import ORTModelForVision2Seq
+            self._processor = TrOCRProcessor.from_pretrained(OCR_MODEL)
+            self._model = ORTModelForVision2Seq.from_pretrained(OCR_MODEL, use_cache=False)
             return True
         except ImportError:
-            message = 'pix2tex is not installed. Run: pip install -e ".[formulas]"'
+            message = 'Pix2Text-MFR needs optimum. Run: pip install -e ".[formulas]"'
         except Exception as error:                 # e.g. the model could not be downloaded
-            message = f"could not load pix2tex ({type(error).__name__}: {error})"
+            message = f"could not load Pix2Text-MFR ({type(error).__name__}: {error})"
         if not self._warned:
             print(f"   ⚠ Formula OCR skipped: {message}")
             self._warned = True
         self.available = False
         return False
+
+
+def on_square(image, margin: float = 0.1):
+    """The formula centred on a white square, proportions unchanged. (The model resizes every image
+    to a square: a wide formula would otherwise be stretched and its symbols distorted.)"""
+    from PIL import Image
+    if image.mode in ("RGBA", "LA", "P"):            # transparent background -> white
+        image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image.convert("RGBA"))
+    image = image.convert("RGB")
+    side = int(max(image.size) * (1 + 2 * margin))
+    canvas = Image.new("RGB", (side, side), "white")
+    canvas.paste(image, ((side - image.width) // 2, (side - image.height) // 2))
+    return canvas
+
+
+def normalize_latex(latex: str) -> str:
+    """Pix2Text-MFR puts a space between all tokens ("\\frac { 1 6 } { x }", "\\operatorname { s i n }").
+    Drop them, except where needed: between a command and a following letter ("\\cos x"), and in "\\ "."""
+    out = ""
+    for token in latex.split():
+        if out and ((re.search(r"\\[a-zA-Z]+$", out) and re.match(r"[a-zA-Z]", token))
+                    or re.search(r"(?<!\\)\\$", out)):     # "\\ " (a space command) stays
+            out += " "
+        out += token
+    return out

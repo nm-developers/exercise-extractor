@@ -87,7 +87,7 @@ Needed only for `--ocr`:
 
 ### Optional: formula support
 
-Needed only for `--formulas` (math OCR): `pip install -e ".[viewer,formulas]"`. This installs **pix2tex** and **PyTorch** (a large download, 1–2 GB). The OCR model (~120 MB) is downloaded automatically the first time it runs.
+Needed only for `--formulas` (math OCR): `pip install -e ".[viewer,formulas]"`. This installs **optimum** with **ONNX Runtime**. The OCR model, **Pix2Text-MFR** (`breezedeus/pix2text-mfr`), is downloaded automatically from Hugging Face the first time it runs.
 
 ## Usage
 
@@ -128,12 +128,14 @@ Many EPUBs store small formulas (fractions, exponents…) as images, so their te
 
 1. the image's **alt text**, if it has one;
 2. its **file name**, if it describes the formula (e.g. `…_40by3_r1.jpg` → `40/3`);
-3. **math OCR** with pix2tex, giving LaTeX (e.g. `$\frac{d^{2}y}{dx^{2}}$`). Formula vs. figure is decided by height: short images (up to 160 px) are treated as formulas, however wide.
+3. **math OCR** with Pix2Text-MFR, giving LaTeX (e.g. `$\frac{d^{2}y}{dx^{2}}$`). Formula vs. figure is decided by height: short images (up to 160 px) are treated as formulas, however wide.
 
 - Figures and graphs are left alone; the original EPUB is never modified (a temporary copy is used).
 - OCR results are cached in `<book folder>/.formula_cache/<book>.json`, so later runs are fast. The **first run is slow** (about 1–2 s per image; a book can have thousands).
 - Every OCR result is checked before use (also results already in the cache): results that look wrong — unbalanced brackets, symbols that don't occur in AP math/physics (e.g. `\phantom`, unmatched `\rangle`) — are rejected and the image is left as is, because a wrong value is worse than a missing one. Tiny images (e.g. a small `4/3`) are stricter: only simple formulas are accepted.
-- Without pix2tex installed, only steps 1 and 2 are used.
+- Before OCR, each formula image is centred on a white square with its proportions unchanged (the model resizes images to a square, so wide formulas would otherwise be distorted).
+- OCR results are cached in `<book folder>/.formula_cache/<book>.pix2text.json`, so OCR runs only once per image. (The older `<book>.json` cache holds pix2tex results and is no longer used.)
+- Without the OCR model installed, only steps 1 and 2 are used.
 
 ### Figures
 
@@ -141,7 +143,7 @@ Images in the exercise pages are saved as PNG files in `<output>/<book>_images/`
 
 - A figure is attached to the exercise whose text it appears in, or — if it appears after an exercise's answer options — to the **next** exercise (figures usually come right before their question, "…in the figure above"). Figures inside a shared-context block ("Questions 5 and 6 refer to…") go to all those questions.
 - Images inside **explanations** are saved too (`"explanation_images"`) and shown in the explanation at the place where they appear in the book — e.g. formula lines that formula OCR could not convert.
-- Small images are ignored (in questions: under 40 × 15 pt; in explanations: under 80 × 15 pt), as are full-page scan backgrounds.
+- Small images are ignored (in questions: under 20 × 15 pt; in explanations: under 20 × 15 pt), as are full-page scan backgrounds.
 - When the same figure appears twice in a row (EPUBs often contain two sizes), only one copy is kept — the larger one, unless it is cut by the page edge.
 
 ### Errors

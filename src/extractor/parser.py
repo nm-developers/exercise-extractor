@@ -25,6 +25,10 @@ PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v|[il|]{1,3})\s*(?:[:,\]].*)?$
 # "SECTION I, Part B": a sub-part of the same section; its numbering continues (29, 30...).
 SUBPART_LABEL = re.compile(r",\s*part\s+[a-z]\b", re.IGNORECASE)
 
+# "END OF PART A, SECTION I" / "END OF SECTION I" / "END OF EXAM": what follows (instructions for the next part)
+# is not part of any exercise, until the next exercise or part heading.
+END_MARKER = re.compile(r"^end of (?:part|section|exam)\b", re.IGNORECASE)
+
 # Marker that pdf_reader puts where an image appears: "[[IMG:p27_1]]".
 IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)(:inline)?\]\]$")   # ":inline" = formula-sized image
 
@@ -36,7 +40,7 @@ SHARED_CONTEXT = re.compile(r"^questions?\s+(\d+)\s*(?:and|-|–|through|to)\s*(
 
 # Lines that are never part of an exercise.
 NOISE = re.compile(
-    r"^(click here to download|solutions can be found|stop$|end of section|go on to the next page)",
+    r"^(click here to download|solutions can be found|stop$|go on to the next page|answers and explanations\b)",
     re.IGNORECASE,
 )
 
@@ -60,6 +64,9 @@ class _State:
         self.context_images: list[str] = []    # images inside a "Questions X and Y refer to..." block
         self.pending_images: list[str] = []    # images waiting for the next exercise
         self.images_to_current = False
+        self.skipping = False                  # after "END OF PART A...": skip the instructions
+        self.subpart: str | None = None        # "SECTION I, Part B" label for the next exercises
+        self.subpart_index: list[str | None] = []  # sub-part label of each finished exercise
 
     @property
     def part_id(self) -> int:
@@ -71,6 +78,7 @@ class _State:
             self.current.choices = {k: _clean(v) for k, v in self.current.choices.items()}
             self.exercises.append(self.current)
             self.part_index.append(self.part_id)
+            self.subpart_index.append(self.subpart)
         self.current, self.current_choice = None, None
         self.in_subpart, self.sub_counter = False, 0
 
@@ -100,6 +108,19 @@ def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False)
 
 
 def _handle_line(s: _State, line: str, page_number: int) -> None:
+    # "END OF PART A, SECTION I": the current exercise ends; skip the next part's instructions.
+    if END_MARKER.match(line):
+        s.finish_current()
+        s.collecting_context = False
+        s.pending_images = []
+        s.skipping = True
+        return
+    if s.skipping:
+        m = EXERCISE_START.match(line)
+        if not (PART_HEADING.match(line) or (m and int(m.group(1)) == s.expected_number())):
+            return
+        s.skipping = False
+
     # 0. An image. It belongs to the shared context, to the current exercise (if it appears
     #    in the question text), or to the NEXT exercise (if it appears after the current one's
     #    options: figures usually come right before their question, "...in the figure above").
@@ -123,8 +144,15 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
     if m := PART_HEADING.match(line):
         numeral = _roman(m.group(1))
         if SUBPART_LABEL.search(line) and s.parts and s.parts[-1][0] == numeral:
-            return  # "SECTION I, Part B" right after Section I: same section, numbering continues
+            # "SECTION I, Part B" right after Section I: same section, numbering continues;
+            # the next exercises get this label. Its instructions follow: skip them.
+            s.finish_current()
+            s.collecting_context = False
+            s.subpart = line
+            s.skipping = True
+            return
         s.finish_current()
+        s.subpart = None
         s.collecting_context = False
         s.pending_images = []                  # images before a section heading are not exercise figures
         s.parts.append((numeral, line))
@@ -214,13 +242,13 @@ def _resolve_parts(s: _State) -> list[Exercise]:
         last_heading_of_group[g] = i
 
     result = []
-    for exercise, p in zip(s.exercises, s.part_index):
+    for exercise, p, subpart in zip(s.exercises, s.part_index, s.subpart_index):
         if p == -1:
             result.append(exercise)  # exercises before any heading
             continue
         g = group_of[p]
         if p == last_heading_of_group[g]:
-            exercise.part = group_names[g]
+            exercise.part = subpart or group_names[g]
             result.append(exercise)
     return result
 

@@ -15,7 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 viewer = ["streamlit>=1.40"]
 ocr = ["ocrmypdf>=16"]
-formulas = ["pix2tex>=0.1.4", "pillow"]
+formulas = ["optimum[onnxruntime]", "transformers", "pillow"]
 
 [project.scripts]
 extract-exercises = "extractor.__main__:main"
