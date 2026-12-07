@@ -42,6 +42,14 @@ def as_markdown(text: str) -> str:
 STEP = re.compile(r"\s*\b(Step\s+\d+\s*:)")
 
 
+PART_LABEL = re.compile(r"(?m)^\(([a-z])\)")
+
+
+def with_part_labels(markdown_text: str) -> str:
+    """Parts of a question, "(a)", "(b)"... at the start of a line, in bold."""
+    return PART_LABEL.sub(r"**(\1)**", markdown_text)
+
+
 def with_step_lines(markdown_text: str) -> str:
     """Start each "Step N:" of an explanation on its own line, in bold."""
     return STEP.sub(lambda m: f"\n\n**{m.group(1)}**", markdown_text).strip()
@@ -86,7 +94,7 @@ def show_with_images(text: str, images: list[str], base: Path, steps: bool = Fal
             if chunk in by_id:
                 show_image(base / by_id[chunk])
         elif chunk.strip():
-            markdown_text = as_markdown(chunk.strip())
+            markdown_text = with_part_labels(as_markdown(chunk.strip()))
             st.markdown(with_step_lines(markdown_text) if steps else markdown_text)
     marked = set(IMAGE_MARKER.findall(text + " " + elsewhere))
     for image_id, image in by_id.items():

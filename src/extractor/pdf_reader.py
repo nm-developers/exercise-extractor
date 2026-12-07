@@ -1,6 +1,7 @@
 """Step 1: read the PDF — find exercise sections and get their text."""
 
 import re
+from collections import Counter
 from pathlib import Path
 
 import pymupdf
@@ -82,6 +83,9 @@ def _find_sections(pdf_path: Path, keep) -> list[Section]:
 
 
 IMAGE_MARKER = "[[IMG:{}]]"     # placed in the text where an image appears
+PARAGRAPH_MARKER = "[[P]]"      # line placed between paragraphs (blocks separated by a vertical gap)
+PARAGRAPH_GAP = 6               # pt: a smaller gap between text blocks is the same paragraph (EPUB)
+PDF_PARAGRAPH_FACTOR = 1.3      # PDFs: a gap 1.3× the page's usual line gap starts a new paragraph
 MIN_IMAGE_SIZE = 60             # points: smaller images (icons, inline formula pieces) are not figures
 MAX_IMAGE_COVERAGE = 0.7        # images covering more of the page are scan backgrounds, not figures
 IMAGE_DPI = 150
@@ -127,8 +131,19 @@ def _text_with_images(page, page_number: int, images: dict[str, bytes], state: d
     flags = pymupdf.TEXTFLAGS_BLOCKS | pymupdf.TEXT_PRESERVE_IMAGES
     blocks = page.get_text("blocks", flags=flags)
     originals = _original_images(page) if any(b[6] == 1 for b in blocks) else {}
+    last_bottom = None                 # bottom of the previous block on this page
+    paragraph_gap = _paragraph_gap(page, blocks)
+    dollars = state.get("dollars", 0)  # "$" seen on earlier pages (a formula can continue on the next page)
+    in_formula = lambda: (dollars + "".join(parts).count("$")) % 2 == 1
     for x0, y0, x1, y1, text, _block_no, block_type in blocks:
+        # A vertical gap before this block starts a new paragraph (not inside an open $...$ formula).
+        if last_bottom is not None and y0 - last_bottom >= paragraph_gap and not in_formula():
+            parts.append("\n" + PARAGRAPH_MARKER + "\n")
+        last_bottom = y1 if last_bottom is None else max(last_bottom, y1)
         if block_type == 0:
+            # Lines indented with non-breaking spaces are separate lines in the book (stacked equations).
+            if not in_formula():
+                text = re.sub(r"\n(?=\u00a0)", "\n" + PARAGRAPH_MARKER + "\n", text)
             parts.append(text)
             if text.strip():
                 previous = None
@@ -159,7 +174,23 @@ def _text_with_images(page, page_number: int, images: dict[str, bytes], state: d
         parts.append("\n" + IMAGE_MARKER.format(image_id + (":inline" if small else "")) + "\n")
         previous = (image_id, width, height, fits)
     state["previous"] = previous
+    state["dollars"] = dollars + "".join(parts).count("$")
     return "".join(parts)
+
+
+def _paragraph_gap(page, blocks) -> float:
+    """Smallest vertical gap between blocks that means a new paragraph. EPUBs (laid out by PyMuPDF):
+    lines of a paragraph touch, paragraphs are spaced. PDFs: each line can be its own block, so
+    compare with the page's most common gap between lines."""
+    if page.parent.is_reflowable:
+        return PARAGRAPH_GAP
+    gaps, bottom = [], None
+    for block in blocks:
+        if bottom is not None and block[1] > bottom:
+            gaps.append(round(block[1] - bottom))
+        bottom = block[3] if bottom is None else max(bottom, block[3])
+    usual = Counter(gaps).most_common(1)[0][0] if gaps else 0
+    return max(PARAGRAPH_GAP, PDF_PARAGRAPH_FACTOR * usual)
 
 
 def _original_images(page) -> dict[tuple, dict]:

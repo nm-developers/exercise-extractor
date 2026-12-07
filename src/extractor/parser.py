@@ -29,6 +29,8 @@ SUBPART_LABEL = re.compile(r",\s*part\s+[a-z]\b", re.IGNORECASE)
 # is not part of any exercise, until the next exercise or part heading.
 END_MARKER = re.compile(r"^end of (?:part|section|exam)\b", re.IGNORECASE)
 
+PARAGRAPH_MARKER = "[[P]]"     # pdf_reader puts this line between paragraphs
+
 # Marker that pdf_reader puts where an image appears: "[[IMG:p27_1]]".
 IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)(:inline)?\]\]$")   # ":inline" = formula-sized image
 
@@ -108,6 +110,12 @@ def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False)
 
 
 def _handle_line(s: _State, line: str, page_number: int) -> None:
+    # Paragraph break (from pdf_reader): kept in the exercise's text, ignored everywhere else.
+    if line == PARAGRAPH_MARKER:
+        if s.current is not None and s.current_choice is None and not s.skipping:
+            s.current.text += "\n" + PARAGRAPH_MARKER
+        return
+
     # "END OF PART A, SECTION I": the current exercise ends; skip the next part's instructions.
     if END_MARKER.match(line):
         s.finish_current()
@@ -259,13 +267,20 @@ def _roman(numeral: str) -> str:
 
 
 def _clean(text: str) -> str:
-    """Join lines broken by the PDF layout, but keep sub-parts like (a), (b), i., ii. on new lines."""
+    """Join lines broken by the PDF layout, but start a new line at each paragraph (as in the book)
+    and at sub-parts like (a), (b), i., ii."""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     out: list[str] = []
+    new_paragraph = False
     for line in lines:
+        if line == PARAGRAPH_MARKER:
+            new_paragraph = True
+            continue
         starts_subpart = re.match(r"^(\([a-z]\)|[ivx]+\.)(\s|$)", line)
-        if out and not starts_subpart:
+        if out and not starts_subpart and not new_paragraph:
             out[-1] += " " + line
         else:
             out.append(line)
-    return "\n".join(out)
+        new_paragraph = False
+    # A line break of the layout before an exponent/index: "(x − 2) $^{\frac{2}{3}}$" -> "(x − 2)$^{...}$"
+    return re.sub(r"[ \t]+(?=\$[\^_]\{)", "", "\n".join(out))
