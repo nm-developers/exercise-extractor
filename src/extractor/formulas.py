@@ -70,6 +70,10 @@ KNOWN_D_COMMANDS = {"delta", "displaystyle", "div", "dot", "ddot", "dfrac", "det
                     "dashv", "dbinom", "digamma", "dotplus", "dashrightarrow", "dashleftarrow"}
 ASTERISK = re.compile(r"(?<!operatorname)\*")   # "^{*}", "e^{*}": a misread limit or x (not \operatorname*)
 BOLD = re.compile(r"\\(?:mathbf|boldsymbol|bf|textbf|pmb)(?![a-zA-Z])")   # AP formulas use no bold
+REAL_PART = re.compile(r"\\(?:Re|real|reals|Im|image)(?![a-zA-Z])")   # ℜ, ℑ: not used in AP math
+FONT_SIZE = re.compile(r"\\(?:tiny|scriptsize|footnotesize|small|normalsize|large|Large|LARGE|huge|Huge)"
+                       r"(?![a-zA-Z])")                                # a real formula has no size commands
+QUOTE_PRIME = re.compile(r"'\s*\^\s*\{?\s*\\prime")              # "x^{'^{\prime}}": a misread exponent n
 BLANK_RUN = re.compile(r"(?:\s*(?:\\quad|\\qquad|\\;)){6,}")   # 6+ spaces in a row: OCR read nothing
 
 
@@ -152,31 +156,66 @@ def _replace_images(page: str, folder: str, epub: zipfile.ZipFile, cache: dict, 
     return "".join(out)
 
 
-# A text superscript/subscript (no images, links or nested scripts inside): "5<sup>3</sup><sup>x</sup>".
-SCRIPT_TAG = re.compile(r"<(sup|sub)\b[^>]*>((?:(?!<(?:img|a|sup|sub)\b|</(?:sup|sub)>).)*)</\1>", re.S | re.I)
+# Text superscripts/subscripts, possibly nested: "5<sup>3</sup><sup>x</sup>", "e<sup>−</sup><sup>t<sup>2</sup></sup>".
+SCRIPT_TAG = re.compile(r"<(/?)(sup|sub)\b[^>]*>", re.I)
 SCRIPT_FUNCTIONS = re.compile(r"\b(sin|cos|tan|sec|csc|cot|ln|log)\b")
+
+
+def _script_spans(fragment: str):
+    """Top-level <sup>/<sub> elements of the fragment: (start, end, kind, inner HTML)."""
+    depth, start, kind = 0, 0, ""
+    for m in SCRIPT_TAG.finditer(fragment):
+        if not m.group(1):                         # opening tag
+            if depth == 0:
+                start, kind, inner_start = m.start(), m.group(2).lower(), m.end()
+            depth += 1
+        elif depth:                                # closing tag
+            depth -= 1
+            if depth == 0:
+                yield start, m.end(), kind, fragment[inner_start:m.start()]
+
+
+def _inner_latex(inner: str) -> str | None:
+    """LaTeX for a script's content, nested scripts included ("t<sup>2</sup>" -> "t^{2}").
+    None if it contains an image or a link (left alone)."""
+    if re.search(r"<(?:img|a)\b", inner, re.I):
+        return None
+    parts, pos = [], 0
+    for start, end, kind, nested in _script_spans(inner):
+        body = _inner_latex(nested)
+        if body is None:
+            return None
+        parts += [_script_latex(_plain(inner[pos:start])), ("^{" if kind == "sup" else "_{") + body + "}"]
+        pos = end
+    parts.append(_script_latex(_plain(inner[pos:])))
+    return "".join(parts)
+
+
+def _plain(fragment: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", fragment))
 
 
 def _replace_scripts(page: str) -> str:
     """Text superscripts/subscripts -> LaTeX, joining adjacent ones: "5<sup>3</sup><sup>x</sup>" -> "5$^{3x}$".
     (PyMuPDF keeps only the characters, so 5³ˣ would otherwise become "53x".)"""
-    out, last_end, run = [], 0, None        # run = [kind, texts, start, end] of adjacent tags
+    out, last_end, run = [], 0, None        # run = [kind, bodies, start, end] of adjacent tags
     def flush():
         if run:
             out.append(page[last_end:run[2]].rstrip(" \t\n"))   # "a <sup>f(x)</sup>": no gap before it
-            body = _script_latex("".join(run[1]))
+            body = "".join(run[1])
             out.append(html.escape(f"$^{{{body}}}$" if run[0] == "sup" else f"$_{{{body}}}$") if body else "")
-    for m in SCRIPT_TAG.finditer(page):
-        kind = m.group(1).lower()
-        text = html.unescape(re.sub(r"<[^>]+>", "", m.group(2)))
-        if run and run[0] == kind and not page[run[3]:m.start()].strip():
-            run[1].append((" " if page[run[3]:m.start()] else "") + text)
-            run[3] = m.end()
+    for start, end, kind, inner in _script_spans(page):
+        body = _inner_latex(inner)
+        if body is None:                    # image or link inside: leave this one alone
+            continue
+        if run and run[0] == kind and not page[run[3]:start].strip():
+            run[1].append(("\\," if page[run[3]:start] else "") + body)
+            run[3] = end
             continue
         flush()
         if run:
             last_end = run[3]
-        run = [kind, [text], m.start(), m.end()]
+        run = [kind, [body], start, end]
     flush()
     if run:
         last_end = run[3]
@@ -224,6 +263,7 @@ def plausible_latex(latex: str, tiny: bool = False) -> bool:
         return bool(SIMPLE_FORMULA.match(latex.replace("\\,", " ")))
     if (SUSPICIOUS.search(latex) or BLANK_RUN.search(latex) or EMPTY_ACCENT.search(latex)
             or LINE_BREAK.search(latex) or ASTERISK.search(latex) or BOLD.search(latex)
+            or REAL_PART.search(latex) or FONT_SIZE.search(latex) or QUOTE_PRIME.search(latex)
             or any(c not in KNOWN_D_COMMANDS for c in D_COMMAND.findall(latex))):
         return False
     if latex.count("{") != latex.count("}"):

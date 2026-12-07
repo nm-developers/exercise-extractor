@@ -40,7 +40,7 @@ SHARED_CONTEXT = re.compile(r"^questions?\s+(\d+)\s*(?:and|-|–|through|to)\s*(
 
 # Lines that are never part of an exercise.
 NOISE = re.compile(
-    r"^(click here to download|solutions can be found|stop$|go on to the next page)",
+    r"^(click here to download|solutions can be found|stop$|go on to the next page|answers and explanations\b)",
     re.IGNORECASE,
 )
 
