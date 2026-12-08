@@ -12,9 +12,26 @@ from pathlib import Path
 import streamlit as st
 from PIL import Image
 
-from viewer.loader import filter_exercises, find_books, load_sections
+from viewer.loader import UNCATEGORIZED, filter_exercises, find_books, load_sections, topic_of, unit_of
 
 st.set_page_config(page_title="Exercise Viewer", page_icon="📘", layout="wide")
+
+# Sidebar: wider, and in the open drop-down lists long names (book titles, topics) wrap onto several
+# lines instead of being cut. (The selected value can't wrap, so the full book name is also shown below it.)
+st.markdown("""<style>
+[data-testid="stSidebar"] { width: 420px !important; min-width: 420px !important; }
+[role="listbox"] [role="option"] { height: auto !important; min-height: 40px; padding-top: 6px; padding-bottom: 6px; }
+[role="listbox"] [role="option"] > div { white-space: normal !important; overflow: visible !important;
+    text-overflow: clip !important; }
+/* less empty space at the top of the sidebar and between its menus: less scrolling */
+[data-testid="stSidebarHeader"] { height: 2rem !important; padding-top: 0.5rem !important; padding-bottom: 0 !important; }
+[data-testid="stSidebarUserContent"] { padding-top: 0 !important; }
+[data-testid="stSidebarUserContent"] [data-testid="stVerticalBlock"] { gap: 0.4rem !important; }
+[data-testid="stSidebarUserContent"] h1 { padding-top: 0 !important; padding-bottom: 0.8rem !important; font-size: 1.5rem !important; }
+</style>""", unsafe_allow_html=True)
+
+OUTPUT_FOLDER = Path("exercises")   # where the extractor saves its results (run the viewer from the project folder)
+PRACTICE_TEST = re.compile(r"practice (test|exam)|diagnostic test", re.IGNORECASE)
 
 
 # "$...$" whose content looks like LaTeX (from formula OCR), e.g. "$\frac{40}{3}$".
@@ -105,7 +122,7 @@ def show_with_images(text: str, images: list[str], base: Path, steps: bool = Fal
 # --- Sidebar: choose file, section and filters --------------------------------
 st.sidebar.title("📘 Exercise Viewer")
 
-folder = Path(st.sidebar.text_input("Output folder", value="exercises"))
+folder = OUTPUT_FOLDER
 books_by_subject = find_books(folder)
 if not books_by_subject:
     st.warning(f"No JSON files found in `{folder}/` or its subfolders. Run the extractor first.")
@@ -118,23 +135,37 @@ if subject == ALL:
 else:
     choices = [(subject, p) for p in books_by_subject[subject]]
 
-book_subject, json_path = st.sidebar.selectbox(
-    "Book",
-    choices,
-    format_func=lambda c: f"{c[0]} / {c[1].stem}" if subject == ALL else c[1].stem,
-)
+book_subject, json_path = st.sidebar.selectbox("Book", choices, format_func=lambda c: c[1].stem)
+st.sidebar.caption(json_path.stem)          # the full name (long names are cut in the box above)
 sections = load_sections(json_path)
 if not sections:
     st.warning(f"`{json_path.name}` has no exercise sections.")
     st.stop()
 
+kind = st.sidebar.selectbox("Exercises", ["All sections", "Practice tests only"])
+shown = [i for i, s in enumerate(sections) if kind == "All sections" or PRACTICE_TEST.search(s["title"])]
+if not shown:
+    st.warning("This book has no practice test sections.")
+    st.stop()
+
 section_titles = [f"{s['title']} ({len(s['exercises'])})" for s in sections]
-section_index = st.sidebar.selectbox("Section", range(len(sections)), format_func=lambda i: section_titles[i])
+column1, column2 = st.sidebar.columns(2)
+section_index = column1.selectbox("Section", shown, format_func=lambda i: section_titles[i])
 section = sections[section_index]
 
 parts = sorted({ex["part"] for ex in section["exercises"] if ex.get("part")})
-part = st.sidebar.selectbox("Part", ["All", *parts]) if parts else "All"
-search = st.sidebar.text_input("Search text")
+part = column2.selectbox("Part", ["All", *parts]) if parts else column2.selectbox("Part", ["All"], disabled=True)
+
+
+def _ordered(names: set[str]) -> list[str]:
+    """Units/topics in course order ("Unit 2" before "Unit 10", "1.2" before "1.10"); Uncategorized last."""
+    numbers = lambda name: [int(n) for n in re.findall(r"\d+", name.split(":")[0])] or [0]
+    return sorted(names - {UNCATEGORIZED}, key=numbers) + ([UNCATEGORIZED] if UNCATEGORIZED in names else [])
+
+
+unit = st.sidebar.selectbox("Unit", ["All", *_ordered({unit_of(ex) for ex in section["exercises"]})])
+topics = {topic_of(ex) for ex in section["exercises"] if unit == "All" or unit_of(ex) == unit}
+topic = st.sidebar.selectbox("Topic", ["All", *_ordered(topics)])
 
 # --- Overview -----------------------------------------------------------------
 st.title(section["title"])
@@ -147,7 +178,8 @@ col2.metric("Exercises in this book", total)
 col3.metric("Sections in this book", len(sections))
 
 # --- Exercises ----------------------------------------------------------------
-exercises = filter_exercises(section["exercises"], None if part == "All" else part, search)
+exercises = filter_exercises(section["exercises"], None if part == "All" else part,
+                             unit=None if unit == "All" else unit, topic=None if topic == "All" else topic)
 st.write(f"Showing **{len(exercises)}** exercise(s)")
 
 current_part = None
@@ -158,6 +190,7 @@ for ex in exercises:
 
     with st.container(border=True):
         st.markdown(f"**{ex['number']}.** &nbsp; <span style='color:gray'>page {ex['page']}</span>", unsafe_allow_html=True)
+        st.caption(f"🏷 {unit_of(ex)} · {topic_of(ex)}" if ex.get("topic") else f"🏷 {UNCATEGORIZED}")
         if ex.get("context"):
             st.info(as_markdown(ex["context"]))
         if ex["text"].strip() or ex.get("images"):

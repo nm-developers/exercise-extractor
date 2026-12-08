@@ -27,6 +27,11 @@ exercise-extractor/
 │   │   ├── ocr.py          # optional OCR step for scanned PDFs
 │   │   ├── formulas.py     # optional formula-image → text step for EPUBs
 │   │   └── exporter.py     # save .json / .txt
+│   ├── categorizer/        # optional: AP unit and topic of each exercise (Ollama)
+│   │   ├── __main__.py     # `python -m categorizer <folder>`: categorize existing results
+│   │   ├── core.py         # categorize one book
+│   │   ├── matcher.py      # asks the Ollama model for the topic of an exercise
+│   │   └── reference.py    # reads raw_data/AP_Reference_Database.xlsx (courses, units, topics)
 │   └── viewer/             # browse the results
 │       ├── __main__.py     # `python -m viewer` launches the app
 │       ├── loader.py       # find, read and filter the JSON files
@@ -89,6 +94,12 @@ Needed only for `--ocr`:
 
 Needed only for `--formulas` (math OCR): `pip install -e ".[viewer,formulas]"`. This installs **optimum** with **ONNX Runtime**. The OCR model, **Pix2Text-MFR** (`breezedeus/pix2text-mfr`), is downloaded automatically from Hugging Face the first time it runs.
 
+### Optional: categorizer
+
+Needed only for `--categorize` and `python -m categorizer`:
+1. Install **Ollama** (https://ollama.com/download) and download the model: `ollama pull qwen3:8b`.
+2. `pip install -e ".[viewer,formulas,categorizer]"` (installs the `ollama` package and `openpyxl`).
+
 ## Usage
 
 ```bash
@@ -96,7 +107,7 @@ python -m extractor raw_data                  # all PDFs/EPUBs directly in a fol
 python -m extractor raw_data/book.pdf         # a single PDF (or .epub)
 python -m extractor raw_data -o results       # custom output folder (created if missing)
 
-python -m viewer                              # open the viewer in the browser
+python -m viewer                              # open the viewer in the browser (run it from the project folder: it reads exercises/)
 ```
 
 Folder names with spaces need quotes, e.g. `python -m extractor "raw_data/raw_source/AP Physics 1" -o "exercises/AP Physics 1"`.
@@ -111,6 +122,8 @@ Every extraction is also copied to `exercises/raw_exercises/`, whatever output f
 | `--skip-existing` | Skip books that already have a `.json` in the output folder — useful to re-run only books that failed |
 | `--ocr` | OCR scanned PDFs before extracting them (see below) |
 | `--formulas` | EPUBs: replace inline formula images with text (see below) |
+| `--categorize` | Add the AP unit and topic of each exercise (see below) |
+| `--model NAME` | Ollama model for `--categorize` (default: `qwen3:8b`) |
 
 Options can be combined, e.g. `--skip-existing --ocr`.
 
@@ -136,6 +149,22 @@ Many EPUBs store small formulas (fractions, exponents…) as images, so their te
 - Before OCR, each formula image is centred on a white square with its proportions unchanged (the model resizes images to a square, so wide formulas would otherwise be distorted).
 - OCR results are cached in `<book folder>/.formula_cache/<book>.pix2text.json`, so OCR runs only once per image. (The older `<book>.json` cache holds pix2tex results and is no longer used.)
 - Without the OCR model installed, only steps 1 and 2 are used.
+
+### Categorizer (`--categorize`)
+
+Adds two fields to each exercise: `"unit"` (e.g. `"Unit 1: Limits and Continuity"`) and `"topic"` (e.g. `"1.2 Defining Limits and Using Limit Notation"`), from the official lists in `raw_data/AP_Reference_Database.xlsx`.
+
+- The course is recognized from the book's folder name (e.g. `AP Calculus AB`), or else from the book name. If it isn't recognized, both fields stay empty.
+- A local **Ollama** model (default `qwen3:8b`) gets the course's topic list and the exercise (question, options, start of the solution) and answers with a topic number. An answer that isn't an official topic is ignored: the fields stay `""`.
+- Answers are cached in `<output>/.categorizer_cache/<book>.json`, so each exercise is asked only once per model.
+- To categorize results that already exist, without extracting again:
+  ```bash
+  python -m categorizer "exercises/AP Calculus AB"            # every .json in that folder
+  python -m categorizer "exercises/AP Calculus AB/book.json"  # one file
+  python -m categorizer "exercises/AP Calculus AB" --force    # ask the model again
+  ```
+  The `.json` and `.txt` files are rewritten with the new fields.
+- If Ollama isn't running, the book is still saved, without categories.
 
 ### Figures
 

@@ -43,6 +43,8 @@ def save_txt(sections: list[Section], path: Path) -> None:
             if ex.context:
                 lines.append(f"\n[Context] {ex.context}")
             lines.append(f"\n{ex.number}. {ex.text}   (p. {ex.page})")
+            if ex.unit or ex.topic:
+                lines.append(f"   [{ex.unit} | {ex.topic}]")
             for image in ex.images:
                 lines.append(f"   [image: {image}]")
             for letter, choice in ex.choices.items():

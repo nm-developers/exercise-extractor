@@ -7,6 +7,7 @@ Usage:
     python -m extractor raw_data --skip-existing # skip books whose .json is already in the output folder
     python -m extractor raw_data --ocr           # OCR scanned PDFs first (saved as "<name> (OCR).pdf")
     python -m extractor raw_data --formulas      # EPUBs: turn inline formula images into text
+    python -m extractor raw_data --categorize    # add the AP unit and topic of each exercise (Ollama)
 
 Every run ALSO saves a copy of all results in RAW_COPY_DIR ("exercises/raw_exercises"),
 whatever output folder is chosen.
@@ -26,19 +27,22 @@ SUPPORTED_EXTENSIONS = {".pdf", ".epub"}
 RAW_COPY_DIR = Path("exercises") / "raw_exercises"
 
 
-def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False, use_formulas: bool = False) -> bool:
-    """Extract one book. Returns True if results were saved, False if it was skipped."""
+def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False, use_formulas: bool = False,
+                 categorize_model: str | None = None) -> bool:
+    """Extract one book. Returns True if results were saved, False if it was skipped.
+    categorize_model: if given, categorize the exercises with this Ollama model (--categorize)."""
     with ExitStack() as stack:
         if use_formulas and book_path.suffix.lower() == ".epub":
             print(f"\n📘 {book_path.name}\n   🧮 Converting formula images to text (OCR can take a while the first time)...")
             temp_epub, stats = stack.enter_context(formulas.epub_with_formulas(book_path))
             print(f"   {stats.summary()}")
-            return _process(book_path, out_dirs, use_ocr, source=temp_epub, announce=False)
-        return _process(book_path, out_dirs, use_ocr)
+            return _process(book_path, out_dirs, use_ocr, source=temp_epub, announce=False,
+                            categorize_model=categorize_model)
+        return _process(book_path, out_dirs, use_ocr, categorize_model=categorize_model)
 
 
 def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path | None = None,
-             announce: bool = True) -> bool:
+             announce: bool = True, categorize_model: str | None = None) -> bool:
     """`book_path` names the book; `source` is the file actually read (a temporary EPUB with formulas)."""
     if announce:
         print(f"\n📘 {book_path.name}")
@@ -92,6 +96,9 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
             all_answers.setdefault(key, {}).update(items)
     matched = answers.attach_answers(sections, all_answers)
 
+    if categorize_model:
+        _categorize(sections, book_path, name, out_dirs[0], categorize_model)
+
     for out_dir in out_dirs:
         exporter.save_images(sections, images, out_dir, name)
     exporter.image_paths(sections, name)
@@ -102,6 +109,18 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     with_images = sum(1 for s in sections for ex in s.exercises if ex.images or ex.explanation_images)
     print(f"   ✅ {total} exercises saved ({matched} with answers, {with_images} with images)")
     return True
+
+
+def _categorize(sections, book_path: Path, name: str, out_dir: Path, model: str) -> None:
+    """--categorize: add the AP unit and topic to each exercise. If Ollama can't be used, the book
+    is still saved, without categories."""
+    from categorizer.core import CACHE_FOLDER, CategorizerError, categorize_book
+    print(f"   🏷 Categorizing with {model}...")
+    try:
+        print("   " + categorize_book(sections, [book_path.parent.name, name],
+                                      out_dir / CACHE_FOLDER / f"{name}.json", model=model))
+    except (CategorizerError, FileNotFoundError, ImportError) as error:
+        print(f"   ⚠ Not categorized: {error}")
 
 
 def main() -> None:
@@ -125,6 +144,13 @@ def main() -> None:
         help="EPUBs: replace inline formula images with text (alt text, file name, or math OCR with Pix2Text-MFR); "
              "results are cached per book",
     )
+    arg_parser.add_argument(
+        "--categorize",
+        action="store_true",
+        help="Add the AP unit and topic of each exercise, using a local Ollama model "
+             "(reference: raw_data/AP_Reference_Database.xlsx)",
+    )
+    arg_parser.add_argument("--model", default="qwen3:8b", help="Ollama model for --categorize (default: qwen3:8b)")
     args = arg_parser.parse_args()
 
     if args.input.is_file():
@@ -163,7 +189,8 @@ def main() -> None:
             already_done.append(book)
             continue
         try:
-            if not process_book(book, out_dirs, use_ocr=args.ocr, use_formulas=args.formulas):
+            if not process_book(book, out_dirs, use_ocr=args.ocr, use_formulas=args.formulas,
+                                categorize_model=args.model if args.categorize else None):
                 nothing_found.append(book)
         except KeyboardInterrupt:
             raise
