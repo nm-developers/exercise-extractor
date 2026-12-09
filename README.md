@@ -10,7 +10,7 @@ Extracts exercises **and their answers** from textbook PDFs and EPUBs, saves the
 4. **Save** one `.json` and one `.txt` file per book, plus the exercises' **figures** as PNG files.
 5. **Browse** the results in a Streamlit viewer, grouped by subject (one subfolder per subject), with figures and rendered formulas.
 
-Optionally, scanned PDFs can be OCR'd first (`--ocr`), and formula images in EPUBs can be converted to text (`--formulas`).
+Optionally, scanned PDFs can be read with MinerU (`--mineru`) or OCR'd first (`--ocr`), and formula images in EPUBs can be converted to text (`--formulas`).
 
 ## Project structure
 
@@ -24,7 +24,8 @@ exercise-extractor/
 │   │   ├── pdf_reader.py   # table of contents, page text, scan detection
 │   │   ├── parser.py       # text → exercises
 │   │   ├── answers.py      # solutions → answers attached to exercises
-│   │   ├── ocr.py          # optional OCR step for scanned PDFs
+│   │   ├── ocr.py          # optional OCR step for scanned PDFs (Tesseract)
+│   │   ├── mineru_reader.py # optional MinerU reader for scanned PDFs
 │   │   ├── formulas.py     # optional formula-image → text step for EPUBs
 │   │   └── exporter.py     # save .json / .txt
 │   ├── categorizer/        # optional: AP unit and topic of each exercise (Ollama)
@@ -90,6 +91,10 @@ Needed only for `--ocr`:
    - **Ghostscript** (PDF processing)
 3. Make sure both are on the `PATH`: `tesseract --version` and `gswin64c --version` (Windows) or `gs --version` (Linux/macOS) must print a version.
 
+### Optional: MinerU (scanned books)
+
+Needed only for `--mineru`: `pip install -e ".[mineru]"`. MinerU runs **locally**; its models (a few GB) are downloaded the first time it runs.
+
 ### Optional: formula support
 
 Needed only for `--formulas` (math OCR): `pip install -e ".[viewer,formulas]"`. This installs **optimum** with **ONNX Runtime**. The OCR model, **Pix2Text-MFR** (`breezedeus/pix2text-mfr`), is downloaded automatically from Hugging Face the first time it runs.
@@ -108,6 +113,7 @@ python -m extractor raw_data/book.pdf         # a single PDF (or .epub)
 python -m extractor raw_data -o results       # custom output folder (created if missing)
 
 python -m viewer                              # open the viewer in the browser (run it from the project folder: it reads exercises/)
+python -m viewer --edit                       # same, plus menus to check each exercise's unit and topic by hand
 ```
 
 Folder names with spaces need quotes, e.g. `python -m extractor "raw_data/raw_source/AP Physics 1" -o "exercises/AP Physics 1"`.
@@ -120,6 +126,8 @@ Every extraction is also copied to `exercises/raw_exercises/`, whatever output f
 |---|---|
 | `-o FOLDER`, `--output FOLDER` | Output folder (default: `exercises`) |
 | `--skip-existing` | Skip books that already have a `.json` in the output folder — useful to re-run only books that failed |
+| `--mineru` | Scanned PDFs: read the exercise pages with MinerU (see below) |
+| `--mineru-tier LEVEL` | MinerU quality: `flash`, `basic`, `standard` (default) or `advanced` (needs a GPU) |
 | `--ocr` | OCR scanned PDFs before extracting them (see below) |
 | `--formulas` | EPUBs: replace inline formula images with text (see below) |
 | `--categorize` | Add the AP unit and topic of each exercise (see below) |
@@ -134,6 +142,18 @@ Options can be combined, e.g. `--skip-existing --ocr`.
 - If a `(OCR)` version already exists, it is **reused** (no new OCR run) and the original is skipped, even without `--ocr`.
 - Results keep the original name (`Book.json`), so `--skip-existing` works the same way. Books already extracted are skipped **before** OCR, so the slow step runs only when needed.
 - OCR takes time (minutes per book) and its text can contain errors, especially in formulas.
+
+### MinerU (`--mineru`)
+
+Better than `--ocr` for scanned books: MinerU reads the page images and gives formulas as LaTeX, tables as tables, and figures as images.
+
+- Only **scanned** PDFs are read with MinerU; digital PDFs and EPUBs are processed as usual. The book file is never modified.
+- Only the pages of the exercise and answer sections (found with the table of contents) are read, not the whole book.
+- MinerU always reads the page images, even if the scan has its own (often poor) text layer. It runs locally: the book is never uploaded.
+- The result of each page is saved in `<book folder>/.mineru_cache/<book>.json`, so each page is read only once. Delete that file to read the book again.
+- Quality level: `--mineru-tier` (`flash` → `basic` → `standard` → `advanced`; default `standard`). `advanced` uses the same models but works harder on each page; MinerU offers it only with a graphics card (GPU). The cache remembers the level of each page: pages read at a lower level than asked for are read again, the others are reused.
+- If a `(OCR)` version of the book exists, it is ignored: the original scan is read.
+- Speed is printed for each range of pages (seconds per page). The first run of a book can take a long time without a graphics card.
 
 ### Formulas (`--formulas`)
 
@@ -166,6 +186,12 @@ Adds two fields to each exercise: `"unit"` (e.g. `"Unit 1: Limits and Continuity
   The `.json` and `.txt` files are rewritten with the new fields.
 - If Ollama isn't running, the book is still saved, without categories.
 
+### Checking the categories by hand (`python -m viewer --edit`)
+
+In edit mode, each exercise shows two menus, **Unit (checked)** and **Topic (checked)**, with the official units and topics of the book's course (from `raw_data/AP_Reference_Database.xlsx`), and a **✔ Correct** button that copies the categorizer's answer into them. Each choice is saved at once into the book's `.json` (fields `"unit_checked"` and `"topic_checked"`) and `.txt`.
+
+These two fields are only ever set by hand: the extractor and the categorizer never change them, and when they rewrite a `.json` they keep them (matched by section, part and exercise number).
+
 ### Figures
 
 Images in the exercise pages are saved as PNG files in `<output>/<book>_images/` and listed in each exercise's `"images"` field (paths relative to the `.json`); the viewer shows each one where it appears in the text (marked `[[IMG:id]]` in the text), or under the question for figures placed before it.
@@ -185,5 +211,5 @@ A book that cannot be processed (e.g. a damaged file) is reported with the reaso
 - **Books without a table of contents (bookmarks) are not supported yet** — this includes most scanned books, even after OCR.
 - Formula OCR (`--formulas`) can misread formulas, especially very small ones; it currently works for EPUBs only.
 - OCR text can be inaccurate: formulas are usually garbled, and misread question numbers (e.g. "1." read as "lL") can cause missing exercises or answers.
-- Scanned PDFs without `--ocr` are skipped; scans that already have an OCR text layer are processed with a warning.
+- Scanned PDFs without `--mineru` or `--ocr` are skipped; scans that already have an OCR text layer are processed with a warning.
 - EPUB page numbers come from PyMuPDF's layout, so they don't match a printed edition.

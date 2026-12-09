@@ -11,22 +11,12 @@ The .txt file next to each .json is rewritten too. Needs Ollama running, with th
 """
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
 from categorizer.core import CACHE_FOLDER, CategorizerError, DEFAULT_MODEL, DEFAULT_REFERENCE, categorize_book
 from extractor import exporter
-from extractor.models import Exercise, Section
-
-
-def load_sections(path: Path) -> list[Section]:
-    sections = []
-    for data in json.loads(path.read_text(encoding="utf-8")):
-        exercises = [Exercise(**{k: v for k, v in ex.items() if k in Exercise.__dataclass_fields__})
-                     for ex in data.get("exercises", [])]
-        sections.append(Section(data["title"], data["start_page"], data["end_page"], exercises))
-    return sections
+from extractor.exporter import load_sections
 
 
 def main() -> None:

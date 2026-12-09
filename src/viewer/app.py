@@ -6,7 +6,9 @@ or:
     streamlit run src/viewer/app.py
 """
 
+import json
 import re
+import sys
 from pathlib import Path
 
 import streamlit as st
@@ -30,6 +32,8 @@ st.markdown("""<style>
 [data-testid="stSidebarUserContent"] h1 { padding-top: 0 !important; padding-bottom: 0.8rem !important; font-size: 1.5rem !important; }
 </style>""", unsafe_allow_html=True)
 
+EDIT = "--edit" in sys.argv[1:]     # python -m viewer --edit: check unit and topic by hand
+NOT_CHECKED = "(not checked)"
 OUTPUT_FOLDER = Path("exercises")   # where the extractor saves its results (run the viewer from the project folder)
 PRACTICE_TEST = re.compile(r"practice (test|exam)|diagnostic test", re.IGNORECASE)
 
@@ -47,13 +51,25 @@ def as_markdown(text: str) -> str:
     """
     parts, last = [], 0
     for m in LATEX_SPAN.finditer(text):
-        if not LATEX_HINT.search(m.group(1)):
+        if not (LATEX_HINT.search(m.group(1)) or _looks_like_math(m, text)):
             continue
         parts.append(text[last:m.start()].replace("$", r"\$"))
         parts.append(f"${m.group(1).strip()}$")
         last = m.end()
     parts.append(text[last:].replace("$", r"\$"))
-    return "".join(parts).replace("\n", "  \n")
+    markdown_text = "".join(parts).replace("\n", "  \n")
+    # A table (rows "| a | b |", from MinerU) needs an empty line before it.
+    return TABLE_START.sub("\n\n", markdown_text)
+
+
+TABLE_START = re.compile(r"  \n(?=\|.*\|\s*\n\|\s*-{3})")
+
+
+def _looks_like_math(m: re.Match, text: str) -> bool:
+    """"$x$", "$f(c) = 0$" (MinerU) are formulas too, but "$5 and $10" is money: like Pandoc, the
+    content must not start or end with a space, and no digit may follow the closing "$"."""
+    content, after = m.group(1), text[m.end():m.end() + 1]
+    return content[0] != " " and content[-1] != " " and not after.isdigit() and not re.fullmatch(r"[\d.,]+", content)
 
 
 STEP = re.compile(r"\s*\b(Step\s+\d+\s*:)")
@@ -119,6 +135,75 @@ def show_with_images(text: str, images: list[str], base: Path, steps: bool = Fal
             show_image(base / image)
 
 
+# --- Edit mode: unit and topic checked by hand ------------------------------------
+@st.cache_resource
+def _courses():
+    """Official units and topics (raw_data/AP_Reference_Database.xlsx); None if it can't be read."""
+    try:
+        from categorizer.reference import DEFAULT_REFERENCE, load_courses
+        return load_courses(DEFAULT_REFERENCE)
+    except Exception as error:                      # missing file, openpyxl not installed...
+        return error
+
+
+def _save(json_path: Path, sections: list[dict]) -> None:
+    """Write the checked values to the book's .json (and refresh its .txt)."""
+    json_path.write_text(json.dumps(sections, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        from extractor import exporter
+        exporter.save_txt(exporter.load_sections(json_path), json_path.with_suffix(".txt"))
+    except Exception:
+        pass                                         # the .txt is only a convenience
+
+
+def _unit_of_topic(course, topic_label: str) -> str:
+    return next((t.unit for t in course.topics.values() if t.label == topic_label), "")
+
+
+def _on_unit(json_path, sections, ex, key, course):
+    value = st.session_state[f"unit|{key}"]
+    ex["unit_checked"] = "" if value == NOT_CHECKED else value
+    if ex.get("topic_checked") and _unit_of_topic(course, ex["topic_checked"]) != ex["unit_checked"]:
+        ex["topic_checked"] = ""                     # the topic belongs to another unit
+    _save(json_path, sections)
+
+
+def _on_topic(json_path, sections, ex, key, course):
+    value = st.session_state[f"topic|{key}|{ex.get('unit_checked', '')}"]
+    ex["topic_checked"] = "" if value == NOT_CHECKED else value
+    if ex["topic_checked"] and not ex.get("unit_checked"):
+        ex["unit_checked"] = _unit_of_topic(course, ex["topic_checked"])
+        st.session_state[f"unit|{key}"] = ex["unit_checked"]
+    _save(json_path, sections)
+
+
+def _on_correct(json_path, sections, ex, key):
+    """✔ Correct: the categorizer's unit and topic are right."""
+    ex["unit_checked"], ex["topic_checked"] = ex.get("unit", ""), ex.get("topic", "")
+    st.session_state[f"unit|{key}"] = ex["unit_checked"]
+    _save(json_path, sections)
+
+
+def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list[dict]) -> None:
+    units = list(dict.fromkeys(t.unit for t in course.topics.values()))
+    unit_now = ex.get("unit_checked", "")
+    topics = [t.label for t in course.topics.values() if not unit_now or t.unit == unit_now]
+    column1, column2, column3 = st.columns([4, 6, 1.6])
+    unit_options = [NOT_CHECKED, *units]
+    column1.selectbox("Unit (checked)", unit_options,
+                      index=unit_options.index(unit_now) if unit_now in unit_options else 0,
+                      key=f"unit|{key}", on_change=_on_unit, args=(json_path, sections, ex, key, course))
+    topic_options = [NOT_CHECKED, *topics]
+    topic_now = ex.get("topic_checked", "")
+    column2.selectbox("Topic (checked)", topic_options,
+                      index=topic_options.index(topic_now) if topic_now in topic_options else 0,
+                      key=f"topic|{key}|{unit_now}", on_change=_on_topic, args=(json_path, sections, ex, key, course))
+    column3.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+    column3.button("✔ Correct", key=f"correct|{key}", disabled=not ex.get("topic"),
+                   help="The categorizer's unit and topic are right: copy them into the checked fields",
+                   on_click=_on_correct, args=(json_path, sections, ex, key))
+
+
 # --- Sidebar: choose file, section and filters --------------------------------
 st.sidebar.title("📘 Exercise Viewer")
 
@@ -138,6 +223,18 @@ else:
 book_subject, json_path = st.sidebar.selectbox("Book", choices, format_func=lambda c: c[1].stem)
 st.sidebar.caption(json_path.stem)          # the full name (long names are cut in the box above)
 sections = load_sections(json_path)
+course = None
+if EDIT:
+    courses = _courses()
+    if isinstance(courses, Exception):
+        st.sidebar.error(f"Edit mode off: can't read the AP reference database ({courses}).")
+    else:
+        from categorizer.reference import find_course
+        course = find_course(courses, book_subject, json_path.stem)
+        if course is None:
+            st.sidebar.warning("Edit mode: the course of this book wasn't recognized.")
+        else:
+            st.sidebar.success(f"✏️ Edit mode — {course.name}")
 if not sections:
     st.warning(f"`{json_path.name}` has no exercise sections.")
     st.stop()
@@ -191,6 +288,11 @@ for ex in exercises:
     with st.container(border=True):
         st.markdown(f"**{ex['number']}.** &nbsp; <span style='color:gray'>page {ex['page']}</span>", unsafe_allow_html=True)
         st.caption(f"🏷 {unit_of(ex)} · {topic_of(ex)}" if ex.get("topic") else f"🏷 {UNCATEGORIZED}")
+        if course is not None:
+            index = next(i for i, e in enumerate(section["exercises"]) if e is ex)
+            show_check_menus(ex, f"{json_path.stem}|{section_index}|{index}", course, json_path, sections)
+        elif ex.get("unit_checked") or ex.get("topic_checked"):
+            st.caption(f"✔ Checked: {ex.get('unit_checked', '')} · {ex.get('topic_checked', '')}")
         if ex.get("context"):
             st.info(as_markdown(ex["context"]))
         if ex["text"].strip() or ex.get("images"):

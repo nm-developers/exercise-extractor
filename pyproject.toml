@@ -15,6 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 viewer = ["streamlit>=1.40"]
 ocr = ["ocrmypdf>=16"]
+mineru = ["mineru"]
 formulas = ["optimum[onnxruntime]", "transformers", "pillow"]
 categorizer = ["ollama", "openpyxl"]
 

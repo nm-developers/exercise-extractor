@@ -17,6 +17,8 @@ class Exercise:
     explanation_images: list[str] = field(default_factory=list)  # images inside the explanation (same format)
     unit: str = ""                                     # AP course unit, e.g. "Unit 1: Limits and Continuity" (categorizer)
     topic: str = ""                                    # AP course topic, e.g. "1.2 Defining Limits and Using Limit Notation"
+    unit_checked: str = ""                             # unit chosen by hand in the viewer (--edit); never set by the code
+    topic_checked: str = ""                            # topic chosen by hand in the viewer (--edit); never set by the code
 
 
 @dataclass
