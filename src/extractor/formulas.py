@@ -147,13 +147,28 @@ def _replace_images(page: str, folder: str, epub: zipfile.ZipFile, cache: dict, 
             stats.failed += 1
             out.append(match.group(0))             # keep the image
             continue
-        if _inside_tag(page, match.start(), "sup"):          # exponent: 5x + "4/3" -> 5x^(4/3)
-            text = "^" + (f"({text})" if len(text) > 1 else text)
+        if _inside_tag(page, match.start(), "sup"):          # exponent: 5x + "4/3" -> 5x$^{\frac{4}{3}}$
+            text = f"$^{{{_exponent_latex(text)}}}$"
         else:
             text = f" {text} "
         out.append(html.escape(text))
     out.append(page[last_end:])
-    return "".join(out)
+    page = "".join(out)
+    # "<sup>−<span>$^{\frac{1}{3}}$": text before the image is part of the exponent -> "$^{−\frac{1}{3}}$"
+    page = re.sub(r"(<sup\b[^>]*>)([^<$]+)((?:<(?!/?sup\b)[^>]+>)*)\$\^\{",
+                  lambda m: f"{m.group(1)}{m.group(3)}$^{{{_script_latex(html.unescape(m.group(2)))}"
+                  if m.group(2).strip() else m.group(0), page)
+    # "5<em>x</em> <sup>$^{...}$</sup>": no gap before an exponent
+    return re.sub(r"\s+(?=(?:<sup\b[^>]*>\s*)+\$\^\{)", "", page)
+
+
+def _exponent_latex(text: str) -> str:
+    """The LaTeX inside an exponent: "4/3" -> "\\frac{4}{3}", "$\\frac{1}{3}$" -> "\\frac{1}{3}"."""
+    text = text.strip()
+    if text.startswith("$") and text.endswith("$"):
+        return text.strip("$").strip()
+    m = re.fullmatch(r"(-?[\w.]+)/(-?[\w.]+)", text)
+    return f"\\frac{{{m.group(1)}}}{{{m.group(2)}}}" if m else text
 
 
 # Text superscripts/subscripts, possibly nested: "5<sup>3</sup><sup>x</sup>", "e<sup>−</sup><sup>t<sup>2</sup></sup>".

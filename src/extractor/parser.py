@@ -29,6 +29,8 @@ SUBPART_LABEL = re.compile(r",\s*part\s+[a-z]\b", re.IGNORECASE)
 # is not part of any exercise, until the next exercise or part heading.
 END_MARKER = re.compile(r"^end of (?:part|section|exam)\b", re.IGNORECASE)
 
+PARAGRAPH_MARKER = "[[P]]"     # pdf_reader puts this line between paragraphs
+
 # Marker that pdf_reader puts where an image appears: "[[IMG:p27_1]]".
 IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)(:inline)?\]\]$")   # ":inline" = formula-sized image
 
@@ -67,6 +69,7 @@ class _State:
         self.skipping = False                  # after "END OF PART A...": skip the instructions
         self.subpart: str | None = None        # "SECTION I, Part B" label for the next exercises
         self.subpart_index: list[str | None] = []  # sub-part label of each finished exercise
+        self.pending_heading: tuple[str, str] | None = None  # same part heading again, during an exercise
 
     @property
     def part_id(self) -> int:
@@ -108,6 +111,12 @@ def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False)
 
 
 def _handle_line(s: _State, line: str, page_number: int) -> None:
+    # Paragraph break (from pdf_reader): kept in the exercise's text, ignored everywhere else.
+    if line == PARAGRAPH_MARKER:
+        if s.current is not None and s.current_choice is None and not s.skipping:
+            s.current.text += "\n" + PARAGRAPH_MARKER
+        return
+
     # "END OF PART A, SECTION I": the current exercise ends; skip the next part's instructions.
     if END_MARKER.match(line):
         s.finish_current()
@@ -151,11 +160,13 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
             s.subpart = line
             s.skipping = True
             return
-        s.finish_current()
-        s.subpart = None
-        s.collecting_context = False
-        s.pending_images = []                  # images before a section heading are not exercise figures
-        s.parts.append((numeral, line))
+        if s.current is not None and s.parts and s.parts[-1][0] == numeral and not s.skipping:
+            # The same heading again in the middle of the exercises: a running page header ("Section I"
+            # on every page), or a real restart (after numbered instructions). The next number decides.
+            s.pending_heading = (numeral, line)
+            return
+        s.pending_heading = None
+        _start_part(s, (numeral, line))
         return
 
     # 1b. "ANSWER KEY" / "EXPLANATIONS": numbering restarts at 1 inside the same part.
@@ -179,6 +190,11 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
     if m := EXERCISE_START.match(line):
         number, rest = int(m.group(1)), m.group(2)
         is_subitem = s.current is not None and s.in_subpart and rest and number == s.sub_counter + 1
+        if s.pending_heading:
+            heading, s.pending_heading = s.pending_heading, None
+            if not is_subitem and number == 1 != s.expected_number():   # numbering restarts: a real heading
+                _start_part(s, heading)
+                is_subitem = False
         if is_subitem:
             s.sub_counter = number
             s.current.text += f"\n{ROMAN[number - 1] if number <= len(ROMAN) else number}. {rest}"
@@ -215,6 +231,15 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
         if SUBPART_START.match(line):
             s.in_subpart, s.sub_counter = True, 0
         s.current.text += "\n" + line
+
+
+def _start_part(s: _State, heading: tuple[str, str]) -> None:
+    """A new part ("Section I: Multiple Choice"): numbering restarts."""
+    s.finish_current()
+    s.subpart = None
+    s.collecting_context = False
+    s.pending_images = []                  # images before a section heading are not exercise figures
+    s.parts.append(heading)
 
 
 def _resolve_parts(s: _State) -> list[Exercise]:
@@ -259,13 +284,20 @@ def _roman(numeral: str) -> str:
 
 
 def _clean(text: str) -> str:
-    """Join lines broken by the PDF layout, but keep sub-parts like (a), (b), i., ii. on new lines."""
+    """Join lines broken by the PDF layout, but start a new line at each paragraph (as in the book)
+    and at sub-parts like (a), (b), i., ii."""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     out: list[str] = []
+    new_paragraph = False
     for line in lines:
+        if line == PARAGRAPH_MARKER:
+            new_paragraph = True
+            continue
         starts_subpart = re.match(r"^(\([a-z]\)|[ivx]+\.)(\s|$)", line)
-        if out and not starts_subpart:
+        if out and not starts_subpart and not new_paragraph:
             out[-1] += " " + line
         else:
             out.append(line)
-    return "\n".join(out)
+        new_paragraph = False
+    # A line break of the layout before an exponent/index: "(x − 2) $^{\frac{2}{3}}$" -> "(x − 2)$^{...}$"
+    return re.sub(r"[ \t]+(?=\$[\^_]\{)", "", "\n".join(out))

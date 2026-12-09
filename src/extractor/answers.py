@@ -111,6 +111,6 @@ def _split_letter(text: str) -> tuple[str, str]:
     first, _, rest = text.partition("\n")
     m = ANSWER_LETTER.match(first.strip())
     if m:
-        explanation = " ".join(filter(None, [m.group(2), rest]))
+        explanation = "\n".join(filter(None, [m.group(2), rest]))   # keep the paragraph break
         return m.group(1), explanation
     return "", text

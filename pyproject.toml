@@ -15,11 +15,14 @@ dependencies = [
 [project.optional-dependencies]
 viewer = ["streamlit>=1.40"]
 ocr = ["ocrmypdf>=16"]
+mineru = ["mineru"]
 formulas = ["optimum[onnxruntime]", "transformers", "pillow"]
+categorizer = ["ollama", "openpyxl"]
 
 [project.scripts]
 extract-exercises = "extractor.__main__:main"
 view-exercises = "viewer.__main__:main"
+categorize-exercises = "categorizer.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

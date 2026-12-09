@@ -9,6 +9,9 @@ SKIP_FOLDERS = {"raw_exercises"}
 # Name used for books saved directly in the output folder (not in a subject subfolder).
 MAIN_FOLDER = "(main folder)"
 
+# Shown for exercises without a unit or topic (not categorized, or the categorizer found none).
+UNCATEGORIZED = "Uncategorized"
+
 
 def list_json_files(folder: Path) -> list[Path]:
     """All .json files directly in a folder, sorted by name."""
@@ -22,7 +25,8 @@ def find_books(root: Path) -> dict[str, list[Path]]:
 
     The subject is the subfolder a file is in, e.g. exercises/AP Physics 1/book.json -> "AP Physics 1".
     Files directly in `root` go under MAIN_FOLDER. Subfolders named in SKIP_FOLDERS are ignored
-    (so books are not listed twice), unless `root` itself is that folder.
+    (so books are not listed twice), unless `root` itself is that folder, and so are hidden folders
+    like ".categorizer_cache" (caches, not books).
     """
     if not root.is_dir():
         return {}
@@ -31,7 +35,7 @@ def find_books(root: Path) -> dict[str, list[Path]]:
         if not (path.is_file() and path.suffix.lower() == ".json"):
             continue
         relative_folder = path.parent.relative_to(root)
-        if any(part in SKIP_FOLDERS for part in relative_folder.parts):
+        if any(part in SKIP_FOLDERS or part.startswith(".") for part in relative_folder.parts):
             continue
         subject = relative_folder.as_posix() if relative_folder.parts else MAIN_FOLDER
         books.setdefault(subject, []).append(path)
@@ -43,12 +47,25 @@ def load_sections(json_path: Path) -> list[dict]:
     return json.loads(json_path.read_text(encoding="utf-8"))
 
 
-def filter_exercises(exercises: list[dict], part: str | None = None, search: str = "") -> list[dict]:
-    """Keep exercises of a given part and/or containing a search term (case-insensitive)."""
+def unit_of(exercise: dict) -> str:
+    return exercise.get("unit") or UNCATEGORIZED
+
+
+def topic_of(exercise: dict) -> str:
+    return exercise.get("topic") or UNCATEGORIZED
+
+
+def filter_exercises(exercises: list[dict], part: str | None = None, search: str = "",
+                     unit: str | None = None, topic: str | None = None) -> list[dict]:
+    """Keep exercises of a given part, unit and topic, and/or containing a search term (case-insensitive)."""
     search = search.strip().lower()
     result = []
     for ex in exercises:
         if part and ex.get("part") != part:
+            continue
+        if unit and unit_of(ex) != unit:
+            continue
+        if topic and topic_of(ex) != topic:
             continue
         if search:
             haystack = " ".join([ex.get("text", ""), ex.get("context", ""), *ex.get("choices", {}).values()]).lower()
