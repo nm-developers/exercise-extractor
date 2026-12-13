@@ -55,9 +55,18 @@ def topic_of(exercise: dict) -> str:
     return exercise.get("topic") or UNCATEGORIZED
 
 
+def class_of(exercise: dict, section_title: str = "") -> str:
+    """Practice Test Exercise / Topic Exercise: the class checked by hand, else the extractor's; older
+    files without it get it from the section title."""
+    from extractor.models import exercise_class_of
+    return (exercise.get("exercise_class_checked") or exercise.get("exercise_class")
+            or exercise_class_of(section_title))
+
+
 def filter_exercises(exercises: list[dict], part: str | None = None, search: str = "",
-                     unit: str | None = None, topic: str | None = None) -> list[dict]:
-    """Keep exercises of a given part, unit and topic, and/or containing a search term (case-insensitive)."""
+                     unit: str | None = None, topic: str | None = None,
+                     exercise_class: str | None = None, section_title: str = "") -> list[dict]:
+    """Keep exercises of a given part, unit, topic and class, and/or containing a search term (case-insensitive)."""
     search = search.strip().lower()
     result = []
     for ex in exercises:
@@ -66,6 +75,8 @@ def filter_exercises(exercises: list[dict], part: str | None = None, search: str
         if unit and unit_of(ex) != unit:
             continue
         if topic and topic_of(ex) != topic:
+            continue
+        if exercise_class and class_of(ex, section_title) != exercise_class:
             continue
         if search:
             haystack = " ".join([ex.get("text", ""), ex.get("context", ""), *ex.get("choices", {}).values()]).lower()

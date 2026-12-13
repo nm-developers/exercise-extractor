@@ -1,4 +1,4 @@
-"""Optional formula step (--formulas): turn inline formula images in EPUBs into text.
+"""Optional formula step (--epub-formulas): turn inline formula images in EPUBs into text.
 
 Many EPUBs store small formulas (fractions, exponents...) as images, so their text is missing.
 For each inline formula image, the replacement text comes from, in order:

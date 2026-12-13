@@ -1,4 +1,4 @@
-"""Optional reader for scanned PDFs (--mineru): read the exercise pages with MinerU.
+"""Optional reader for PDFs (--pdf-mineru: scanned PDFs; --pdf-mineru-all: all PDFs): read the exercise pages with MinerU.
 
 MinerU (https://github.com/opendatalab/MinerU) runs locally and turns page images into Markdown,
 with formulas as LaTeX ($...$) and figures as embedded images. Only the pages of the exercise and

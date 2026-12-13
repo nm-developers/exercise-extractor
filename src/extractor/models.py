@@ -1,6 +1,19 @@
 """Data structures shared by the whole package."""
 
+import re
 from dataclasses import dataclass, field
+
+
+PRACTICE_TEST_CLASS = "Practice Test Exercise"
+TOPIC_CLASS = "Topic Exercise"
+# Section titles of practice tests: "Practice Test 1", "Practice Exam 2", "Diagnostic Test", "Sample Exam"...
+PRACTICE_TEST_TITLE = re.compile(r"practice (test|exam)|diagnostic (test|exam)|sample (test|exam)|"
+                                 r"mock (test|exam)|full[- ]length (test|exam)", re.IGNORECASE)
+
+
+def exercise_class_of(section_title: str) -> str:
+    """Practice Test Exercise if the section is a practice test, otherwise Topic Exercise."""
+    return PRACTICE_TEST_CLASS if PRACTICE_TEST_TITLE.search(section_title) else TOPIC_CLASS
 
 
 @dataclass
@@ -19,6 +32,14 @@ class Exercise:
     topic: str = ""                                    # AP course topic, e.g. "1.2 Defining Limits and Using Limit Notation"
     unit_checked: str = ""                             # unit chosen by hand in the viewer (--edit); never set by the code
     topic_checked: str = ""                            # topic chosen by hand in the viewer (--edit); never set by the code
+    exercise_class: str = ""                           # PRACTICE_TEST_CLASS or TOPIC_CLASS (from the section title)
+    exercise_class_checked: str = ""                   # class chosen by hand in the viewer (--edit)
+    # Checks made by hand in the viewer (--edit): "", "OK", "Error (extraction)" or "Error (source)".
+    # The corrected version is filled ONLY when the check is an error; the extracted text above is never changed.
+    statement_check: str = ""
+    statement_fixed: dict = field(default_factory=dict)  # {"context": ..., "text": ..., "choices": {...}}
+    answer_check: str = ""
+    answer_fixed: dict = field(default_factory=dict)     # {"answer": ..., "explanation": ...}
 
 
 @dataclass

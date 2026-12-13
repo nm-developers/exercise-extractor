@@ -4,18 +4,24 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from extractor.models import Exercise, Section
+from extractor.models import Exercise, Section, exercise_class_of
 
 
-CHECKED_FIELDS = ("unit_checked", "topic_checked")
+# Everything set by hand in the viewer (--edit): kept when the extractor or the categorizer rewrites the file.
+CHECKED_FIELDS = ("unit_checked", "topic_checked", "exercise_class_checked",
+                  "statement_check", "statement_fixed", "answer_check", "answer_fixed")
 
 
 def save_json(sections: list[Section], path: Path) -> None:
-    """Write the results. If the file already exists, the unit and topic checked by hand in the viewer
-    are kept: they are copied into the new results (matched by section, part and exercise number),
-    so re-running the extractor or the categorizer never loses them. (Save the .json before the .txt,
-    so the .txt shows them too.)"""
+    """Write the results. If the file already exists, everything set by hand in the viewer (CHECKED_FIELDS:
+    checked unit, topic and class, statement and answer checks and corrections) is kept: copied into the
+    new results (matched by section, part and exercise number), so re-running the extractor or the
+    categorizer never loses it. Each exercise also gets its class (Practice Test / Topic Exercise) from
+    its section title. (Save the .json before the .txt, so the .txt shows them too.)"""
     _keep_checked(sections, path)
+    for section in sections:                         # Practice Test Exercise / Topic Exercise
+        for ex in section.exercises:
+            ex.exercise_class = ex.exercise_class or exercise_class_of(section.title)
     data = [asdict(s) for s in sections]
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -30,7 +36,13 @@ def load_sections(path: Path) -> list[Section]:
     return sections
 
 
-def _keep_checked(sections: list[Section], path: Path) -> None:
+def restore_checked(sections: list[Section], path: Path) -> None:
+    """Before categorizing a new extraction: copy the hand checks from the existing .json and, for
+    checked exercises, the model's first unit and topic too (they are not asked again)."""
+    _keep_checked(sections, path, with_prediction=True)
+
+
+def _keep_checked(sections: list[Section], path: Path, with_prediction: bool = False) -> None:
     if not path.is_file():
         return
     try:
@@ -48,6 +60,8 @@ def _keep_checked(sections: list[Section], path: Path) -> None:
                 for field in CHECKED_FIELDS:
                     if not getattr(ex, field):
                         setattr(ex, field, previous.get(field, ""))
+                if with_prediction and ex.unit_checked and ex.topic_checked:
+                    ex.unit, ex.topic = previous.get("unit", ""), previous.get("topic", "")
 
 
 def save_images(sections: list[Section], images: dict[str, bytes], out_dir: Path, name: str) -> None:
@@ -85,6 +99,11 @@ def save_txt(sections: list[Section], path: Path) -> None:
                 lines.append(f"   [{ex.unit} | {ex.topic}]")
             if ex.unit_checked or ex.topic_checked:
                 lines.append(f"   [checked: {ex.unit_checked} | {ex.topic_checked}]")
+            if ex.exercise_class:
+                lines.append(f"   [{ex.exercise_class}" + (f" | checked: {ex.exercise_class_checked}]"
+                                                         if ex.exercise_class_checked else "]"))
+            if ex.statement_check or ex.answer_check:
+                lines.append(f"   [statement: {ex.statement_check or '-'} | answer: {ex.answer_check or '-'}]")
             for image in ex.images:
                 lines.append(f"   [image: {image}]")
             for letter, choice in ex.choices.items():

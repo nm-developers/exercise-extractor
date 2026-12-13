@@ -10,7 +10,7 @@ Extracts exercises **and their answers** from textbook PDFs and EPUBs, saves the
 4. **Save** one `.json` and one `.txt` file per book, plus the exercises' **figures** as PNG files.
 5. **Browse** the results in a Streamlit viewer, grouped by subject (one subfolder per subject), with figures and rendered formulas.
 
-Optionally, scanned PDFs can be read with MinerU (`--mineru`) or OCR'd first (`--ocr`), and formula images in EPUBs can be converted to text (`--formulas`).
+Optionally, scanned PDFs can be read with MinerU (`--pdf-mineru`) or OCR'd first (`--ocr`), and formula images in EPUBs can be converted to text (`--epub-formulas`).
 
 ## Project structure
 
@@ -25,7 +25,7 @@ exercise-extractor/
 │   │   ├── parser.py       # text → exercises
 │   │   ├── answers.py      # solutions → answers attached to exercises
 │   │   ├── ocr.py          # optional OCR step for scanned PDFs (Tesseract)
-│   │   ├── mineru_reader.py # optional MinerU reader for scanned PDFs
+│   │   ├── mineru_reader.py # optional MinerU reader for PDFs
 │   │   ├── formulas.py     # optional formula-image → text step for EPUBs
 │   │   └── exporter.py     # save .json / .txt
 │   ├── categorizer/        # optional: AP unit and topic of each exercise (Ollama)
@@ -93,11 +93,11 @@ Needed only for `--ocr`:
 
 ### Optional: MinerU (scanned books)
 
-Needed only for `--mineru`: `pip install -e ".[mineru]"`. MinerU runs **locally**; its models (a few GB) are downloaded the first time it runs.
+Needed only for `--pdf-mineru` / `--pdf-mineru-all`: `pip install -e ".[mineru]"`. MinerU runs **locally**; its models (a few GB) are downloaded the first time it runs.
 
 ### Optional: formula support
 
-Needed only for `--formulas` (math OCR): `pip install -e ".[viewer,formulas]"`. This installs **optimum** with **ONNX Runtime**. The OCR model, **Pix2Text-MFR** (`breezedeus/pix2text-mfr`), is downloaded automatically from Hugging Face the first time it runs.
+Needed only for `--epub-formulas` (math OCR): `pip install -e ".[viewer,formulas]"`. This installs **optimum** with **ONNX Runtime**. The OCR model, **Pix2Text-MFR** (`breezedeus/pix2text-mfr`), is downloaded automatically from Hugging Face the first time it runs.
 
 ### Optional: categorizer
 
@@ -113,7 +113,7 @@ python -m extractor raw_data/book.pdf         # a single PDF (or .epub)
 python -m extractor raw_data -o results       # custom output folder (created if missing)
 
 python -m viewer                              # open the viewer in the browser (run it from the project folder: it reads exercises/)
-python -m viewer --edit                       # same, plus menus to check each exercise's unit and topic by hand
+python -m viewer --edit                       # same, plus checks by hand: unit, topic, class, statement, answer
 ```
 
 Folder names with spaces need quotes, e.g. `python -m extractor "raw_data/raw_source/AP Physics 1" -o "exercises/AP Physics 1"`.
@@ -126,12 +126,14 @@ Every extraction is also copied to `exercises/raw_exercises/`, whatever output f
 |---|---|
 | `-o FOLDER`, `--output FOLDER` | Output folder (default: `exercises`) |
 | `--skip-existing` | Skip books that already have a `.json` in the output folder — useful to re-run only books that failed |
-| `--mineru` | Scanned PDFs: read the exercise pages with MinerU (see below) |
+| `--pdf-mineru` | Scanned PDFs only: read the exercise pages with MinerU (see below) |
+| `--pdf-mineru-all` | All PDFs (scanned and digital): read the exercise pages with MinerU |
 | `--mineru-tier LEVEL` | MinerU quality: `flash`, `basic`, `standard` (default) or `advanced` (needs a GPU) |
 | `--ocr` | OCR scanned PDFs before extracting them (see below) |
-| `--formulas` | EPUBs: replace inline formula images with text (see below) |
+| `--epub-formulas` | EPUBs: replace inline formula images with text (see below) |
 | `--categorize` | Add the AP unit and topic of each exercise (see below) |
 | `--model NAME` | Ollama model for `--categorize` (default: `qwen3:8b`) |
+| `--examples N` | `--categorize`: checked exercises shown to the model as examples for each exercise (default: 8; 0 = none) |
 
 Options can be combined, e.g. `--skip-existing --ocr`.
 
@@ -143,11 +145,13 @@ Options can be combined, e.g. `--skip-existing --ocr`.
 - Results keep the original name (`Book.json`), so `--skip-existing` works the same way. Books already extracted are skipped **before** OCR, so the slow step runs only when needed.
 - OCR takes time (minutes per book) and its text can contain errors, especially in formulas.
 
-### MinerU (`--mineru`)
+### MinerU (`--pdf-mineru`, `--pdf-mineru-all`)
 
 Better than `--ocr` for scanned books: MinerU reads the page images and gives formulas as LaTeX, tables as tables, and figures as images.
 
-- Only **scanned** PDFs are read with MinerU; digital PDFs and EPUBs are processed as usual. The book file is never modified.
+- With `--pdf-mineru`, only **scanned** PDFs are read with MinerU; digital PDFs and EPUBs are processed as usual.
+- With `--pdf-mineru-all`, **digital** PDFs are read with MinerU too (from the page images), which gives formulas as LaTeX instead of flat text. EPUBs are never read with MinerU (use `--epub-formulas`).
+- The book file is never modified.
 - Only the pages of the exercise and answer sections (found with the table of contents) are read, not the whole book.
 - MinerU always reads the page images, even if the scan has its own (often poor) text layer. It runs locally: the book is never uploaded.
 - The result of each page is saved in `<book folder>/.mineru_cache/<book>.json`, so each page is read only once. Delete that file to read the book again.
@@ -155,9 +159,9 @@ Better than `--ocr` for scanned books: MinerU reads the page images and gives fo
 - If a `(OCR)` version of the book exists, it is ignored: the original scan is read.
 - Speed is printed for each range of pages (seconds per page). The first run of a book can take a long time without a graphics card.
 
-### Formulas (`--formulas`)
+### Formulas (`--epub-formulas`)
 
-Many EPUBs store small formulas (fractions, exponents…) as images, so their text is missing. With `--formulas`, each **inline** formula image is replaced by text, taken from (in order):
+Many EPUBs store small formulas (fractions, exponents…) as images, so their text is missing. With `--epub-formulas`, each **inline** formula image is replaced by text, taken from (in order):
 
 1. the image's **alt text**, if it has one;
 2. its **file name**, if it describes the formula (e.g. `…_40by3_r1.jpg` → `40/3`);
@@ -176,21 +180,32 @@ Adds two fields to each exercise: `"unit"` (e.g. `"Unit 1: Limits and Continuity
 
 - The course is recognized from the book's folder name (e.g. `AP Calculus AB`), or else from the book name. If it isn't recognized, both fields stay empty.
 - A local **Ollama** model (default `qwen3:8b`) gets the course's topic list and the exercise (question, options, start of the solution) and answers with a topic number. An answer that isn't an official topic is ignored: the fields stay `""`.
-- Answers are cached in `<output>/.categorizer_cache/<book>.json`, so each exercise is asked only once per model.
+- **Examples from your checks:** the model has no memory, so for each exercise the prompt also includes the most similar exercises already checked by hand in the viewer (from every `.json` of the same course in the output folder and its subfolders), with their correct topic — and the model's earlier wrong answer, if any. Similarity is simple word matching. Number of examples: `--examples N` (default 8; 0 = none). The log shows how many were found: `🏷 Examples: 44 checked exercises found (1 book); 8 used per exercise`. The more exercises you check, the better the examples.
+- **Exercises already checked** (unit and topic) are not asked again: they keep the model's first answer, so it can still be compared with the right one.
+- Answers are cached in `<output>/.categorizer_cache/<book>.json`, so each exercise is asked only once per model and set of examples (new checks → new examples → asked again).
 - To categorize results that already exist, without extracting again:
   ```bash
   python -m categorizer "exercises/AP Calculus AB"            # every .json in that folder
   python -m categorizer "exercises/AP Calculus AB/book.json"  # one file
   python -m categorizer "exercises/AP Calculus AB" --force    # ask the model again
+  python -m categorizer "exercises/AP Calculus AB" --evaluate # accuracy on the checked exercises
   ```
+  `--evaluate` changes nothing: it asks the model about every exercise checked by hand — **without** showing it its own answer as an example — and prints how often it matches your check, e.g. `🧪 44 checked exercises: unit 29/44 (66%), topic 23/44 (52%)`. Use it to compare models (`--model`) or numbers of examples (`--examples`).
   The `.json` and `.txt` files are rewritten with the new fields.
 - If Ollama isn't running, the book is still saved, without categories.
 
-### Checking the categories by hand (`python -m viewer --edit`)
+### Checking exercises by hand (`python -m viewer --edit`)
 
-In edit mode, each exercise shows two menus, **Unit (checked)** and **Topic (checked)**, with the official units and topics of the book's course (from `raw_data/AP_Reference_Database.xlsx`), and a **✔ Correct** button that copies the categorizer's answer into them. Each choice is saved at once into the book's `.json` (fields `"unit_checked"` and `"topic_checked"`) and `.txt`.
+In edit mode, each exercise shows:
 
-These two fields are only ever set by hand: the extractor and the categorizer never change them, and when they rewrite a `.json` they keep them (matched by section, part and exercise number).
+- **Unit (checked)** and **Topic (checked)**: menus with the official units and topics of the book's course (from `raw_data/AP_Reference_Database.xlsx`) plus **Undefined** (fits no unit/topic). The **✔** next to each menu copies the categorizer's value into it.
+- **Exercise class (checked)**: **Practice Test Exercise** or **Topic Exercise**, with a **✔** that copies the automatic class. The extractor sets the class (`"exercise_class"`) from the section title: sections named "Practice Test", "Practice Exam", "Diagnostic Test", "Sample Exam"… are practice tests, all others topic exercises. The sidebar has an **Exercise class** filter (above Unit).
+- **✔ All OK** (top right of each exercise): one click when everything is right — the categorizer's unit and topic and the automatic class become the checked values, and the statement and answer are set to OK.
+- **Problem statement** and **Answer** checks: a menu each with *Not checked* (default) / *OK* / *Error (extraction)* / *Error (source)* — whether a mistake comes from the extractor or from the book itself. On an error, edit boxes open (statement: context, question, choices; answer: correct option, explanation) with a **💾 Save** button. The viewer then shows the corrected version.
+
+Fields saved in the `.json` (and shown in the `.txt`): `"unit_checked"`, `"topic_checked"`, `"exercise_class_checked"`, `"statement_check"`, `"answer_check"`, and `"statement_fixed"` / `"answer_fixed"`. The extracted text itself is never changed: the corrected version is stored only while its check is an error (setting the check back to OK or Not checked removes it).
+
+These fields are only ever set by hand: the extractor and the categorizer never change them, and when they rewrite a `.json` they keep them (matched by section, part and exercise number).
 
 ### Figures
 
@@ -207,9 +222,9 @@ A book that cannot be processed (e.g. a damaged file) is reported with the reaso
 
 ## Known limitations
 
-- Formulas that are images are missing as text unless `--formulas` converts them (EPUBs only). Figures are saved as images, but a figure could occasionally be attached to the wrong exercise.
+- Formulas that are images are missing as text unless `--epub-formulas` converts them (EPUBs only). Figures are saved as images, but a figure could occasionally be attached to the wrong exercise.
 - **Books without a table of contents (bookmarks) are not supported yet** — this includes most scanned books, even after OCR.
-- Formula OCR (`--formulas`) can misread formulas, especially very small ones; it currently works for EPUBs only.
+- Formula OCR (`--epub-formulas`) can misread formulas, especially very small ones; it currently works for EPUBs only.
 - OCR text can be inaccurate: formulas are usually garbled, and misread question numbers (e.g. "1." read as "lL") can cause missing exercises or answers.
-- Scanned PDFs without `--mineru` or `--ocr` are skipped; scans that already have an OCR text layer are processed with a warning.
+- Scanned PDFs without `--pdf-mineru` or `--ocr` are skipped; scans that already have an OCR text layer are processed with a warning.
 - EPUB page numbers come from PyMuPDF's layout, so they don't match a printed edition.

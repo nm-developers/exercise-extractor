@@ -6,9 +6,10 @@ Usage:
     python -m extractor raw_data -o my_output    # choose the output folder
     python -m extractor raw_data --skip-existing # skip books whose .json is already in the output folder
     python -m extractor raw_data --ocr           # OCR scanned PDFs first (saved as "<name> (OCR).pdf")
-    python -m extractor raw_data --mineru        # scanned PDFs: read the exercise pages with MinerU instead
-    python -m extractor raw_data --mineru --mineru-tier advanced   # higher MinerU quality (needs a GPU)
-    python -m extractor raw_data --formulas      # EPUBs: turn inline formula images into text
+    python -m extractor raw_data --pdf-mineru      # scanned PDFs: read the exercise pages with MinerU instead
+    python -m extractor raw_data --pdf-mineru-all  # all PDFs (scanned and digital) with MinerU
+    python -m extractor raw_data --pdf-mineru --mineru-tier advanced   # higher MinerU quality (needs a GPU)
+    python -m extractor raw_data --epub-formulas   # EPUBs: turn inline formula images into text
     python -m extractor raw_data --categorize    # add the AP unit and topic of each exercise (Ollama)
 
 Every run ALSO saves a copy of all results in RAW_COPY_DIR ("exercises/raw_exercises"),
@@ -30,8 +31,9 @@ RAW_COPY_DIR = Path("exercises") / "raw_exercises"
 
 
 def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False, use_formulas: bool = False,
-                 categorize_model: str | None = None, use_mineru: bool = False,
-                 mineru_tier: str = "standard") -> bool:
+                 categorize_model: str | None = None, mineru: str | None = None,
+                 mineru_tier: str = "standard", example_count: int = 8) -> bool:
+    """mineru: None, "scanned" (--pdf-mineru) or "all" (--pdf-mineru-all)."""
     """Extract one book. Returns True if results were saved, False if it was skipped.
     categorize_model: if given, categorize the exercises with this Ollama model (--categorize)."""
     with ExitStack() as stack:
@@ -40,14 +42,14 @@ def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False, u
             temp_epub, stats = stack.enter_context(formulas.epub_with_formulas(book_path))
             print(f"   {stats.summary()}")
             return _process(book_path, out_dirs, use_ocr, source=temp_epub, announce=False,
-                            categorize_model=categorize_model)
-        return _process(book_path, out_dirs, use_ocr, categorize_model=categorize_model, use_mineru=use_mineru,
-                        mineru_tier=mineru_tier)
+                            categorize_model=categorize_model, example_count=example_count)
+        return _process(book_path, out_dirs, use_ocr, categorize_model=categorize_model, mineru=mineru,
+                        mineru_tier=mineru_tier, example_count=example_count)
 
 
 def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path | None = None,
-             announce: bool = True, categorize_model: str | None = None, use_mineru: bool = False,
-             mineru_tier: str = "standard") -> bool:
+             announce: bool = True, categorize_model: str | None = None, mineru: str | None = None,
+             mineru_tier: str = "standard", example_count: int = 8) -> bool:
     """`book_path` names the book; `source` is the file actually read (a temporary EPUB with formulas)."""
     if announce:
         print(f"\n📘 {book_path.name}")
@@ -60,11 +62,14 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     else:
         book_type = pdf_reader.detect_pdf_type(book_path)
 
-    # --mineru: a scanned PDF is read with MinerU (its own text layer, if any, is not used).
+    # --pdf-mineru: a scanned PDF is read with MinerU (its own text layer, if any, is not used).
+    # --pdf-mineru-all: digital PDFs too (MinerU reads the page images; formulas come out as LaTeX).
     mineru_book = None
-    if use_mineru and book_type != pdf_reader.DIGITAL:
+    is_pdf = book_path.suffix.lower() == ".pdf"
+    if is_pdf and (mineru == "all" or (mineru == "scanned" and book_type != pdf_reader.DIGITAL)):
         from extractor.mineru_reader import MineruBook
-        print("   Scanned PDF — reading the exercise pages with MinerU")
+        kind = "Digital" if book_type == pdf_reader.DIGITAL else "Scanned"
+        print(f"   {kind} PDF — reading the exercise pages with MinerU")
         mineru_book = MineruBook(book_path, mineru_tier)
 
     # --ocr: create the "(OCR)" version of a scanned PDF and extract from it instead.
@@ -76,7 +81,7 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
         book_path, source, book_type = target, target, pdf_reader.SCANNED_OCR
 
     if book_type == pdf_reader.SCANNED and not mineru_book:
-        print("   ⚠ Scanned PDF (images only, no text) — run with --ocr to process it. Skipped.")
+        print("   ⚠ Scanned PDF (images only, no text) — run with --pdf-mineru or --ocr to process it. Skipped.")
         return False
     if mineru_book:
         pass                                    # already announced
@@ -118,7 +123,7 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     matched = answers.attach_answers(sections, all_answers)
 
     if categorize_model:
-        _categorize(sections, book_path, name, out_dirs[0], categorize_model)
+        _categorize(sections, book_path, name, out_dirs[0], categorize_model, example_count)
 
     for out_dir in out_dirs:
         exporter.save_images(sections, images, out_dir, name)
@@ -132,20 +137,23 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     return True
 
 
-def _categorize(sections, book_path: Path, name: str, out_dir: Path, model: str) -> None:
-    """--categorize: add the AP unit and topic to each exercise. If Ollama can't be used, the book
-    is still saved, without categories."""
+def _categorize(sections, book_path: Path, name: str, out_dir: Path, model: str, example_count: int) -> None:
+    """--categorize: add the AP unit and topic to each exercise. Checked exercises in the output folder
+    are shown to the model as examples; exercises already checked keep their first answer.
+    If Ollama can't be used, the book is still saved, without categories."""
     from categorizer.core import CACHE_FOLDER, CategorizerError, categorize_book
+    exporter.restore_checked(sections, out_dir / f"{name}.json")
     print(f"   🏷 Categorizing with {model}...")
     try:
         print("   " + categorize_book(sections, [book_path.parent.name, name],
-                                      out_dir / CACHE_FOLDER / f"{name}.json", model=model))
+                                      out_dir / CACHE_FOLDER / f"{name}.json", model=model,
+                                      examples_folder=out_dir, example_count=example_count))
     except (CategorizerError, FileNotFoundError, ImportError) as error:
         print(f"   ⚠ Not categorized: {error}")
 
 
 def main() -> None:
-    arg_parser = argparse.ArgumentParser(description="Extract exercises from textbook PDFs and EPUBs.")
+    arg_parser = argparse.ArgumentParser(allow_abbrev=False, description="Extract exercises from textbook PDFs and EPUBs.")
     arg_parser.add_argument("input", type=Path, help="A PDF/EPUB file or a folder of them")
     arg_parser.add_argument("-o", "--output", type=Path, default=Path("exercises"), help="Output folder (default: exercises)")
     arg_parser.add_argument(
@@ -159,21 +167,27 @@ def main() -> None:
         help='OCR scanned PDFs before extracting them; the result is saved as "<name> (OCR).pdf" and reused later '
              "(needs OCRmyPDF, Tesseract and Ghostscript)",
     )
-    arg_parser.add_argument(
-        "--mineru",
+    mineru_group = arg_parser.add_mutually_exclusive_group()
+    mineru_group.add_argument(
+        "--pdf-mineru",
         action="store_true",
-        help="Scanned PDFs: read the exercise and answer pages with MinerU (local; formulas as LaTeX). "
+        help="Scanned PDFs only: read the exercise and answer pages with MinerU (local; formulas as LaTeX). "
              "Results are cached in <book folder>/.mineru_cache/",
+    )
+    mineru_group.add_argument(
+        "--pdf-mineru-all",
+        action="store_true",
+        help="All PDFs, scanned and digital: read the exercise and answer pages with MinerU. EPUBs are not affected.",
     )
     arg_parser.add_argument(
         "--mineru-tier",
         choices=["flash", "basic", "standard", "advanced"],
         default="standard",
-        help="MinerU quality level for --mineru (default: standard; advanced needs a GPU). "
+        help="MinerU quality level for --pdf-mineru / --pdf-mineru-all (default: standard; advanced needs a GPU). "
              "Cached pages read at a lower level are read again.",
     )
     arg_parser.add_argument(
-        "--formulas",
+        "--epub-formulas",
         action="store_true",
         help="EPUBs: replace inline formula images with text (alt text, file name, or math OCR with Pix2Text-MFR); "
              "results are cached per book",
@@ -185,6 +199,9 @@ def main() -> None:
              "(reference: raw_data/AP_Reference_Database.xlsx)",
     )
     arg_parser.add_argument("--model", default="qwen3:8b", help="Ollama model for --categorize (default: qwen3:8b)")
+    arg_parser.add_argument("--examples", type=int, default=8, metavar="N",
+                            help="--categorize: number of checked exercises shown to the model as examples "
+                                 "for each exercise (default: 8; 0 = none)")
     args = arg_parser.parse_args()
 
     if args.input.is_file():
@@ -201,8 +218,9 @@ def main() -> None:
         sys.exit(f"No PDF or EPUB files found in {args.input}")
 
     # If a book already has an "(OCR)" version, use that instead of the original (no second OCR run).
-    # With --mineru the original is read, and "(OCR)" versions are left out.
-    if args.mineru:
+    # With MinerU the original is read, and "(OCR)" versions are left out.
+    mineru = "all" if args.pdf_mineru_all else "scanned" if args.pdf_mineru else None
+    if mineru:
         books = [b for b in books if not (ocr.is_ocr_version(b) and b.with_name(ocr.result_name(b) + b.suffix).is_file())]
     else:
         books = sorted({ocr.ocr_version_of(b) if not ocr.is_ocr_version(b) and ocr.ocr_version_of(b).is_file() else b
@@ -227,9 +245,9 @@ def main() -> None:
             already_done.append(book)
             continue
         try:
-            if not process_book(book, out_dirs, use_ocr=args.ocr, use_formulas=args.formulas,
+            if not process_book(book, out_dirs, use_ocr=args.ocr, use_formulas=args.epub_formulas,
                                 categorize_model=args.model if args.categorize else None,
-                                use_mineru=args.mineru, mineru_tier=args.mineru_tier):
+                                mineru=mineru, mineru_tier=args.mineru_tier, example_count=args.examples):
                 nothing_found.append(book)
         except KeyboardInterrupt:
             raise
