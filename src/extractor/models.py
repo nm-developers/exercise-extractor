@@ -30,6 +30,8 @@ class Exercise:
     explanation_images: list[str] = field(default_factory=list)  # images inside the explanation (same format)
     unit: str = ""                                     # AP course unit, e.g. "Unit 1: Limits and Continuity" (categorizer)
     topic: str = ""                                    # AP course topic, e.g. "1.2 Defining Limits and Using Limit Notation"
+    items: dict = field(default_factory=dict)          # free response split into items (a), (b)...: the categorizer's
+                                                       # {"a": {"unit": ..., "topic": ...}, ...} (see items.py)
     unit_checked: str = ""                             # unit chosen by hand in the viewer (--edit); never set by the code
     topic_checked: str = ""                            # topic chosen by hand in the viewer (--edit); never set by the code
     exercise_class: str = ""                           # PRACTICE_TEST_CLASS or TOPIC_CLASS (from the section title)
@@ -48,6 +50,7 @@ class Exercise:
     severity: str = ""                                 # "Minor", "Major" or "Critical"
     category_exception: str = ""                       # "Ambiguous", "Out of scope", "Blocked", "Curriculum mismatch"
     review_notes: str = ""                             # free notes (e.g. the source page)
+    items_checked: dict = field(default_factory=dict)  # free response: {"a": {"topic_checked": ..., "unit_checked": ...}}
     exercise_id: str = ""                              # "<book>-<section>-<code>", e.g. "TPR22-01-IA05" (see ids.py)
 
 

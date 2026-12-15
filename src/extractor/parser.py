@@ -37,6 +37,13 @@ IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)(:inline)?\]\]$")   # ":inline" = 
 # Headings in answer sections after which the numbering starts again at 1.
 RESTART_HEADING = re.compile(r"^(answer key|explanations)$", re.IGNORECASE)
 
+# Answer pages: "ANSWERS AND EXPLANATIONS TO SECTION II" starts the answers of that part (read as "Section II").
+ANSWER_PART_HEADING = re.compile(r"^answers?\b.*\bsection\s+(i{1,3}|iv|v|[il|]{1,3})\s*[:.]?$", re.IGNORECASE)
+
+# Answer pages: an answer that starts with its option letter ("19. D The derivative..."): with it, one
+# missing number is skipped (OCR lost "18."), instead of reading nothing more.
+ANSWER_WITH_LETTER = re.compile(r"^\(?[A-E]\)?(?:[\s.:]|$)")
+
 # Shared text for several questions: "Questions 5 and 6 refer to the following material."
 SHARED_CONTEXT = re.compile(r"^questions?\s+(\d+)\s*(?:and|-|–|through|to)\s*(\d+)\s+refer", re.IGNORECASE)
 
@@ -95,7 +102,9 @@ class _State:
 def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False) -> list[Exercise]:
     """Split the pages of one exercise section into Exercise objects.
 
-    images_to_current=True (used for answers): an image always belongs to the item it appears in.
+    images_to_current=True (used for answers): an image always belongs to the item it appears in;
+    "Answers and Explanations to Section II" starts part II; and if one answer number is missing
+    ("17. B ...", then "19. D ..."), the next one is still read.
     """
     s = _State()
     s.images_to_current = images_to_current
@@ -103,6 +112,8 @@ def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False)
     for page_number, text in pages:
         for raw_line in text.splitlines():
             line = raw_line.strip()
+            if images_to_current and (m := ANSWER_PART_HEADING.match(line)):
+                line = f"Section {m.group(1)}"     # (before NOISE, which drops "Answers and explanations...")
             if line and not NOISE.match(line):
                 _handle_line(s, line, page_number)
 
@@ -203,7 +214,9 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
             s.sub_counter = number
             s.current.text += f"\n{ROMAN[number - 1] if number <= len(ROMAN) else number}. {rest}"
             return
-        if number == s.expected_number():
+        missing_one = (s.images_to_current and number == s.expected_number() + 1 and s.current is not None
+                       and bool(ANSWER_WITH_LETTER.match(rest)))
+        if number == s.expected_number() or missing_one:
             s.finish_current()
             s.collecting_context = False
             context = ""

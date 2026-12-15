@@ -16,7 +16,7 @@ from PIL import Image
 
 from extractor.ids import exercise_ids
 from extractor.models import PRACTICE_TEST_CLASS, TOPIC_CLASS
-from viewer.loader import UNCATEGORIZED, class_of, filter_exercises, find_books, load_sections, topic_of, unit_of
+from viewer.loader import UNCATEGORIZED, class_of, filter_exercises, find_books, frq_items, load_sections, topic_of, unit_of
 
 st.set_page_config(page_title="Exercise Viewer", page_icon="📘", layout="wide")
 
@@ -218,6 +218,42 @@ def _on_topic(json_path, sections, ex, widget, course):
     _save(json_path, sections)
 
 
+def _on_item(json_path, sections, ex, letter, what, widget, course):
+    """Unit or topic of one item of a free-response question, saved in
+    "items_checked": {"a": {"unit_checked": ..., "topic_checked": ...}, ...}. The topic decides the unit;
+    a unit that doesn't match the topic clears the topic."""
+    value = st.session_state[widget]
+    value = "" if value == NOT_CHECKED else value
+    items = dict(ex.get("items_checked") or {})
+    item = dict(items.get(letter) or {})
+    if what == "topic":
+        item["topic_checked"] = value
+        if _real(value):
+            item["unit_checked"] = _unit_of_topic(course, value) or item.get("unit_checked", "")
+    else:
+        item["unit_checked"] = value
+        topic = item.get("topic_checked", "")
+        if _real(topic) and _real(value) and _unit_of_topic(course, topic) != value:
+            item["topic_checked"] = ""
+    item = {k: v for k, v in item.items() if v}
+    if item:
+        items[letter] = item
+    else:
+        items.pop(letter, None)
+    ex["items_checked"] = dict(sorted(items.items()))
+    _save(json_path, sections)
+
+
+def _on_item_accept(json_path, sections, ex, letter, course):
+    """✔ next to an item: the categorizer's topic for it is right (its unit is set too)."""
+    topic = ((ex.get("items") or {}).get(letter) or {}).get("topic", "")
+    if topic:
+        items = dict(ex.get("items_checked") or {})
+        items[letter] = {"unit_checked": _unit_of_topic(course, topic), "topic_checked": topic}
+        ex["items_checked"] = dict(sorted(items.items()))
+        _save(json_path, sections)
+
+
 def _on_class(json_path, sections, ex, widget):
     value = st.session_state[widget]
     ex["exercise_class_checked"] = "" if value == NOT_CHECKED else value
@@ -260,10 +296,11 @@ def _editing(ex: dict, key: str, kind: str) -> bool:
 def _on_all_ok(json_path, sections, ex, section_title):
     """✔ All OK: the automatic unit, topic and class are right, and the statement, answer, explanation and
     figures / tables are correct."""
-    if ex.get("unit"):
-        ex["unit_checked"] = ex["unit"]
-    if ex.get("topic"):
-        ex["topic_checked"] = ex["topic"]
+    if not frq_items(ex):                  # (questions split into items have a unit and topic per item)
+        if ex.get("unit"):
+            ex["unit_checked"] = ex["unit"]
+        if ex.get("topic"):
+            ex["topic_checked"] = ex["topic"]
     ex["exercise_class_checked"] = class_of({"exercise_class": ex.get("exercise_class")}, section_title)
     for kind in ("statement", "answer", "explanation"):
         ex[f"{kind}_check"], ex[f"{kind}_fixed"] = "OK", {}
@@ -288,6 +325,8 @@ def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list
     _button(column2, "The automatic class is right", f"ok_class|{key}", _on_accept,
             (json_path, sections, ex, "class", section_title))
 
+    if frq_items(ex):
+        return                                 # free response with items: unit and topic per item, below the statement
     units = list(dict.fromkeys(t.unit for t in course.topics.values()))
     unit_now = ex.get("unit_checked", "")
     topics = [t.label for t in course.topics.values()]      # all of them: the topic decides the unit
@@ -314,6 +353,38 @@ def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list
                           key=widget, on_change=_on_topic, args=(json_path, sections, ex, widget, course))
         _button(column2, "The LLM's topic is right (its unit is set too)", f"ok_topic|{key}", _on_accept,
                 (json_path, sections, ex, "topic", section_title, course), disabled=not ex.get("topic"))
+
+
+def show_item_menus(ex: dict, key: str, course, items: list[str], json_path: Path, sections: list[dict]) -> None:
+    """Free-response question split into items (a), (b)...: one line per item with its Unit and Topic
+    (checked), below the statement, then the categorizer's answer for the item with a ✔ that accepts it.
+    The topic decides the unit; a unit narrows the topic list."""
+    units = list(dict.fromkeys(t.unit for t in course.topics.values()))
+    checked = ex.get("items_checked") or {}
+    predicted = ex.get("items") or {}
+    with st.container(border=True):
+        st.markdown("<span style='color:gray'>Unit and topic of each item (checked)</span>", unsafe_allow_html=True)
+        for letter in items:
+            unit_now = (checked.get(letter) or {}).get("unit_checked", "")
+            topic_now = (checked.get(letter) or {}).get("topic_checked", "")
+            column1, column2, column3, column4 = st.columns([0.5, 4.2, 6, 0.7], vertical_alignment="center")
+            column1.markdown(f"**({letter})**")
+            options = [NOT_CHECKED, UNDEFINED, *units]
+            widget = f"item_unit|{key}|{letter}|{unit_now}"
+            column2.selectbox(f"Unit of item ({letter})", options, label_visibility="collapsed",
+                              index=options.index(unit_now) if unit_now in options else 0, key=widget,
+                              on_change=_on_item, args=(json_path, sections, ex, letter, "unit", widget, course))
+            topics = [t.label for t in course.topics.values() if not _real(unit_now) or t.unit == unit_now]
+            options = [NOT_CHECKED, UNDEFINED, *topics]
+            widget = f"item_topic|{key}|{letter}|{unit_now}|{topic_now}"
+            column3.selectbox(f"Topic of item ({letter})", options, label_visibility="collapsed",
+                              index=options.index(topic_now) if topic_now in options else 0, key=widget,
+                              on_change=_on_item, args=(json_path, sections, ex, letter, "topic", widget, course))
+            llm = (predicted.get(letter) or {}).get("topic", "")
+            column4.button("✔", key=f"ok_item|{key}|{letter}", help="The LLM's topic for this item is right",
+                           disabled=not llm, on_click=_on_item_accept, args=(json_path, sections, ex, letter, course))
+            st.markdown(f"<div style='margin:-0.6rem 0 0.3rem 2.2rem; color:gray; font-size:0.85rem'>"
+                        f"LLM: {llm or '—'}</div>", unsafe_allow_html=True)
 
 
 def _on_detail(json_path, sections, ex, field, widget, empty):
@@ -508,6 +579,18 @@ unit = st.sidebar.selectbox("Unit", ["All", *_ordered({unit_of(ex) for ex in sec
 topics = {topic_of(ex) for ex in section["exercises"] if unit == "All" or unit_of(ex) == unit}
 topic = st.sidebar.selectbox("Topic", ["All", *_ordered(topics)])
 
+# Opened from the review table ("?ex=..."): only that exercise is shown. As soon as a filter on the left is
+# changed, go back to normal filtering. (Remembered in the session only: the page address is not changed,
+# so the section stays where it is; a new "Go" in the review table starts again.)
+if target_exercise:
+    filters = (json_path.as_posix(), section_index, part, exercise_class, unit, topic)
+    opened = st.session_state.get("target_filters")
+    if not opened or opened[0] != target_exercise:            # just opened from the table
+        st.session_state["target_filters"] = opened = (target_exercise, filters, False)
+    if opened[2] or opened[1] != filters:                     # a filter was changed: ignore the link
+        st.session_state["target_filters"] = (target_exercise, opened[1], True)
+        target_exercise = ""
+
 # --- Views (edit mode): exercises, and the review table ----------------------------
 # A switch instead of st.tabs, so the review table's "Go" can jump to the exercise view.
 if EDIT:
@@ -590,6 +673,8 @@ with tab_exercises:
                 with st.container(border=True):
                     show_statement({"context": ex.get("context", ""), "text": ex["text"],
                                     "choices": ex.get("choices", {})}, ex, json_path)
+            if course is not None and (items := frq_items(ex)):
+                show_item_menus(ex, key, course, items, json_path, sections)
             if course is not None:
                 # Edit mode: the answer box is always there, with each check right above what it checks.
                 with st.expander("Show answer"):

@@ -6,7 +6,10 @@ prompt includes the most similar exercises whose unit and topic were checked by 
 was one. The more exercises are checked, the better the examples get.
 
 Examples come from every extractor .json in the output folder (and its subfolders) of the same
-course. Similarity is simple word matching (TF-IDF): no extra model is needed.
+course. Free-response questions split into items (a), (b)... give one example per checked item (the
+shared introduction + the item, with the item's topic). Similarity is simple word matching (TF-IDF
+cosine, 0 to 1): no extra model is needed. Examples less similar than MIN_SIMILARITY are not shown;
+if none is similar enough, the prompt has no examples.
 """
 
 import json
@@ -17,8 +20,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from categorizer.reference import Course, find_course
+from extractor.items import item_letters, item_text, question_text, split_question
 
 DEFAULT_EXAMPLES = 8          # examples shown to the model for each exercise
+MIN_SIMILARITY = 0.2          # examples less similar than this (TF-IDF cosine, 0 to 1) are not shown
 MAX_EXAMPLE_TEXT = 500        # characters of each example's exercise text
 UNDEFINED = "Undefined"       # "fits no topic" in the viewer: not usable as an example
 IMAGE_MARKER = re.compile(r"\[\[IMG:[^\]]*\]\]")
@@ -37,9 +42,10 @@ class Example:
     text: str                 # exercise text shown to the model
     topic: str                # correct topic number, e.g. "8.9"
     predicted: str            # model's first topic number ("" if none)
+    item: str = ""            # free response: the item letter ("a", "b"...); "" for a whole exercise
 
     def identity(self) -> tuple:
-        return self.book, self.section, self.part, self.number
+        return self.book, self.section, self.part, self.number, self.item
 
 
 def exercise_text(ex) -> str:
@@ -48,6 +54,14 @@ def exercise_text(ex) -> str:
     parts = [get("context"), get("text")]
     parts += [f"({letter}) {choice}" for letter, choice in (get("choices", {}) or {}).items()]
     return IMAGE_MARKER.sub("[figure]", " ".join(p for p in parts if p)).strip()
+
+
+def item_example_text(ex, letter: str) -> str:
+    """One item of a free-response question as plain text: context, shared introduction and the item."""
+    get = (lambda k, d="": ex.get(k, d)) if isinstance(ex, dict) else (lambda k, d="": getattr(ex, k, d))
+    stem, items = split_question(ex)
+    text = " ".join(p for p in [get("context"), item_text(stem, items.get(letter, ""))] if p)
+    return IMAGE_MARKER.sub("[figure]", text).strip()
 
 
 def _number(course: Course, label: str) -> str:
@@ -69,16 +83,23 @@ def collect(folder: Path, course: Course, courses: dict) -> tuple[list[Example],
             sections = json.loads(path.read_text(encoding="utf-8"))
             for section in sections:
                 for ex in section.get("exercises", []):
-                    topic = _number(course, ex.get("topic_checked", ""))
-                    if not topic:
-                        continue                       # not checked, or "Undefined"
-                    text = exercise_text(ex)
-                    if (text, topic) in seen:
-                        continue                       # same exercise in another copy of the book
-                    seen.add((text, topic))
-                    books.add(path.stem)
-                    examples.append(Example(path.name, section.get("title", ""), ex.get("part", ""),
-                                            ex.get("number", 0), text, topic, _number(course, ex.get("topic", ""))))
+                    letters = item_letters(ex)
+                    if letters:                        # free response: one example per checked item
+                        checked, predicted = ex.get("items_checked") or {}, ex.get("items") or {}
+                        found = [(letter, _number(course, (checked.get(letter) or {}).get("topic_checked", "")),
+                                  item_example_text(ex, letter),
+                                  _number(course, (predicted.get(letter) or {}).get("topic", "")))
+                                 for letter in letters]
+                    else:
+                        found = [("", _number(course, ex.get("topic_checked", "")), exercise_text(ex),
+                                  _number(course, ex.get("topic", "")))]
+                    for letter, topic, text, guess in found:
+                        if not topic or (text, topic) in seen:
+                            continue                   # not checked / "Undefined", or a copy of the same book
+                        seen.add((text, topic))
+                        books.add(path.stem)
+                        examples.append(Example(path.name, section.get("title", ""), ex.get("part", ""),
+                                                ex.get("number", 0), text, topic, guess, letter))
         except (ValueError, TypeError, AttributeError):
             continue                                   # not an extractor result
     return examples, len(books)
@@ -87,10 +108,13 @@ def collect(folder: Path, course: Course, courses: dict) -> tuple[list[Example],
 class ExampleFinder:
     """Finds the checked examples most similar to an exercise (TF-IDF cosine similarity)."""
 
-    def __init__(self, examples: list[Example], course: Course, count: int = DEFAULT_EXAMPLES):
+    def __init__(self, examples: list[Example], course: Course, count: int = DEFAULT_EXAMPLES,
+                 min_similarity: float = MIN_SIMILARITY):
         self.examples = examples
         self.course = course
         self.count = count
+        self.min_similarity = min_similarity
+        self.asked = self.without = 0          # exercises asked about / of them, with no similar example
         documents = [_tokens(e.text) for e in examples]
         frequency = Counter(token for tokens in documents for token in set(tokens))
         total = len(documents)
@@ -98,14 +122,19 @@ class ExampleFinder:
         self._vectors = [self._vector(tokens) for tokens in documents]
 
     def similar(self, text: str, exclude: tuple | None = None) -> list[Example]:
-        """The `count` most similar examples. `exclude`: identity (book, section, part, number) of the
-        exercise itself, so it never sees its own answer (used by --evaluate)."""
+        """The `count` most similar examples, only those at least `min_similarity` similar (none at all if
+        nothing is similar enough). `exclude`: identity (book, section, part, number, item) of the exercise
+        itself, so it never sees its own answer (used by --evaluate)."""
+        self.asked += 1
         if not self.examples or self.count <= 0:
+            self.without += 1
             return []
         query = self._vector(_tokens(text))
         scored = [(_cosine(query, vector), i) for i, vector in enumerate(self._vectors)
                   if self.examples[i].identity() != exclude and self.examples[i].text != text]
+        scored = [(score, i) for score, i in scored if score >= self.min_similarity]
         scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        self.without += not scored
         return [self.examples[i] for _, i in scored[:self.count]]
 
     def prompt(self, examples: list[Example]) -> str:

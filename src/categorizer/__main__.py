@@ -6,6 +6,7 @@ Usage:
     python -m categorizer <folder> --force                    # ask the model again (ignore the cache)
     python -m categorizer <folder> --model qwen3:4b           # use another Ollama model
     python -m categorizer <folder> --examples 12              # show 12 checked examples per exercise (default 8)
+    python -m categorizer <folder> --min-similarity 0.3       # only examples at least 0.3 similar (default 0.2)
     python -m categorizer <folder> --evaluate                 # accuracy on the exercises checked by hand
 
 The course (e.g. AP Calculus AB) is recognized from the folder name, or else from the book name.
@@ -19,7 +20,7 @@ import sys
 from pathlib import Path
 
 from categorizer.core import (CACHE_FOLDER, CategorizerError, DEFAULT_EXAMPLES, DEFAULT_MODEL, DEFAULT_REFERENCE,
-                             categorize_book, evaluate_book)
+                             MIN_SIMILARITY, categorize_book, evaluate_book)
 from extractor import exporter
 from extractor.exporter import load_sections
 
@@ -34,6 +35,9 @@ def main() -> None:
     arg_parser.add_argument("--examples", type=int, default=DEFAULT_EXAMPLES, metavar="N",
                             help=f"Checked exercises shown to the model as examples for each exercise "
                                  f"(default: {DEFAULT_EXAMPLES}; 0 = none)")
+    arg_parser.add_argument("--min-similarity", type=float, default=MIN_SIMILARITY, metavar="S",
+                            help=f"Only show examples at least this similar to the exercise (word-match score "
+                                 f"from 0 to 1; default: {MIN_SIMILARITY}). None similar enough: no examples")
     arg_parser.add_argument("--evaluate", action="store_true",
                             help="Don't change anything: ask the model about the exercises checked by hand "
                                  "(without showing each one its own answer) and print the accuracy")
@@ -61,14 +65,16 @@ def main() -> None:
             if args.evaluate:
                 result = evaluate_book(sections, [path.parent.name, path.stem], path.name, cache_file,
                                        model=args.model, reference=args.reference,
-                                       examples_folder=examples_folder, example_count=args.examples)
+                                       examples_folder=examples_folder, example_count=args.examples,
+                                       min_similarity=args.min_similarity)
                 for i, value in enumerate(result):
                     totals[i] += value
                 print("   " + _accuracy(*result))
                 continue
             summary = categorize_book(sections, [path.parent.name, path.stem], cache_file,
                                       model=args.model, reference=args.reference, force=args.force,
-                                      examples_folder=examples_folder, example_count=args.examples)
+                                      examples_folder=examples_folder, example_count=args.examples,
+                                      min_similarity=args.min_similarity)
         except (CategorizerError, FileNotFoundError) as error:
             sys.exit(f"   ❌ Categorizer stopped: {error}")
         exporter.save_json(sections, path)
@@ -81,7 +87,7 @@ def main() -> None:
 def _accuracy(total: int, unit_ok: int, topic_ok: int) -> str:
     if not total:
         return "🧪 No exercises checked by hand — nothing to evaluate"
-    return (f"🧪 {total} checked exercises: unit {unit_ok}/{total} ({unit_ok / total:.0%}), "
+    return (f"🧪 {total} checked exercises / items: unit {unit_ok}/{total} ({unit_ok / total:.0%}), "
             f"topic {topic_ok}/{total} ({topic_ok / total:.0%})")
 
 

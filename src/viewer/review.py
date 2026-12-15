@@ -5,7 +5,8 @@ in the 📖 Exercises view, in the same browser tab. "🔎 Filters" above the ta
 choose columns, then the values to show.
 
 Soft teal columns are information about the exercise (read-only); Unit status and Topic status come from
-the unit/topic checks in the exercise view (read-only); the others are edited here or in the exercise view
+the unit/topic checks in the exercise view (read-only); "Items checked" (free response, read-only): how
+many items (a), (b)... have a checked topic, e.g. "3 of 5"; the others are edited here or in the exercise view
 and saved at once into the book's .json:
     Statement status -> statement_check      Answer status -> answer_check   (also in the exercise view)
     Explanation status -> explanation_check  Figures / tables status -> figures_check
@@ -69,6 +70,16 @@ def category_status(ex: dict, kind: str) -> str:
     return "OK" if checked == ex.get(kind, "") else "Error"
 
 
+def _items_checked(ex: dict) -> str:
+    """Free-response questions: how many items (a), (b)... have a checked topic (the topic decides the unit), e.g. "3 of 5"."""
+    from viewer.loader import frq_items
+    items = frq_items(ex)
+    if not items:
+        return ""
+    checked = ex.get("items_checked") or {}
+    return f"{sum(1 for i in items if (checked.get(i) or {}).get('topic_checked'))} of {len(items)}"
+
+
 def _rows(sections: list[dict]) -> tuple[pd.DataFrame, list[tuple[int, int]]]:
     """One row per exercise, and where each row comes from (section index, exercise index)."""
     records, where = [], []
@@ -86,6 +97,7 @@ def _rows(sections: list[dict]) -> tuple[pd.DataFrame, list[tuple[int, int]]]:
                 "Answer image refs": len(ex.get("explanation_images", [])),
                 "Unit status": category_status(ex, "unit"),
                 "Topic status": category_status(ex, "topic"),
+                "Items checked": _items_checked(ex),
                 "Statement status": ex.get("statement_check") or CHECKS[0],
                 "Answer status": ex.get("answer_check") or CHECKS[0],
                 "Explanation status": ex.get("explanation_check") or CHECKS[0],
@@ -130,6 +142,7 @@ def _on_edit(key: str, sections: list[dict], where: list[tuple[int, int]], save,
             if "section" in st.query_params:
                 del st.query_params["section"]
             st.session_state["view"] = EXERCISES_VIEW
+            st.session_state.pop("target_filters", None)      # a new jump: the filters start from here
         for column, value in columns.items():
             if column != "Go":
                 edited = True
@@ -148,7 +161,7 @@ def _on_edit(key: str, sections: list[dict], where: list[tuple[int, int]], save,
 
 
 FILTERABLE = ["Section title", "Part (as extracted)", "Record type", "Answer present?", "Explanation present?",
-              "Unit status", "Topic status", "Statement status", "Answer status", "Explanation status",
+              "Unit status", "Topic status", "Items checked", "Statement status", "Answer status", "Explanation status",
               "Figures / tables status", "Primary defect", "Severity", "Category exception",
               "Extraction review status"]
 

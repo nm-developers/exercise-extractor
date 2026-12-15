@@ -42,6 +42,12 @@ def find_books(root: Path) -> dict[str, list[Path]]:
     return dict(sorted(books.items(), key=lambda kv: (kv[0] == MAIN_FOLDER, kv[0].lower())))
 
 
+def frq_items(exercise: dict) -> list[str]:
+    """Items of a free-response question, ["a", "b", "c"...] ([] if not split into items; see extractor.items)."""
+    from extractor.items import item_letters
+    return item_letters(exercise)
+
+
 def load_sections(json_path: Path) -> list[dict]:
     """Read one extractor JSON file: a list of sections, each with its exercises."""
     return json.loads(json_path.read_text(encoding="utf-8"))

@@ -12,7 +12,7 @@ from extractor.models import Exercise, Section, exercise_class_of
 CHECKED_FIELDS = ("unit_checked", "topic_checked", "exercise_class_checked",
                   "statement_check", "statement_fixed", "answer_check", "answer_fixed",
                   "explanation_check", "explanation_fixed", "figures_check", "defect", "severity", "category_exception",
-                  "review_notes")
+                  "review_notes", "items_checked")
 
 
 def save_json(sections: list[Section], path: Path) -> None:
@@ -70,6 +70,11 @@ def _keep_checked(sections: list[Section], path: Path, with_prediction: bool = F
                         setattr(ex, field, previous.get(field, ""))
                 if with_prediction and ex.unit_checked and ex.topic_checked:
                     ex.unit, ex.topic = previous.get("unit", ""), previous.get("topic", "")
+                if with_prediction:              # items checked by hand keep the model's first answer too
+                    for letter, item in (ex.items_checked or {}).items():
+                        old = (previous.get("items") or {}).get(letter)
+                        if item.get("topic_checked") and old:
+                            ex.items[letter] = old
 
 
 def save_images(sections: list[Section], images: dict[str, bytes], out_dir: Path, name: str) -> None:
@@ -107,6 +112,10 @@ def save_txt(sections: list[Section], path: Path) -> None:
                 lines.append(f"   [{ex.unit} | {ex.topic}]")
             if ex.unit_checked or ex.topic_checked:
                 lines.append(f"   [checked: {ex.unit_checked} | {ex.topic_checked}]")
+            for letter, item in (ex.items or {}).items():
+                lines.append(f"   ({letter}) [{item.get('unit', '')} | {item.get('topic', '')}]")
+            for letter, item in (ex.items_checked or {}).items():
+                lines.append(f"   ({letter}) [checked: {item.get('unit_checked', '')} | {item.get('topic_checked', '')}]")
             if ex.exercise_class:
                 lines.append(f"   [{ex.exercise_class}" + (f" | checked: {ex.exercise_class_checked}]"
                                                          if ex.exercise_class_checked else "]"))
