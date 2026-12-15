@@ -40,6 +40,14 @@ class Exercise:
     statement_fixed: dict = field(default_factory=dict)  # {"context": ..., "text": ..., "choices": {...}}
     answer_check: str = ""
     answer_fixed: dict = field(default_factory=dict)     # {"answer": ..., "explanation": ...}
+    # Review table (viewer --edit): more checks ("", "OK", "Error (extraction)", "Error (source)") and details.
+    explanation_check: str = ""
+    figures_check: str = ""                            # figures / tables
+    defect: str = ""                                   # primary defect: "Math notation", "Figure / table"...
+    severity: str = ""                                 # "Minor", "Major" or "Critical"
+    category_exception: str = ""                       # "Ambiguous", "Out of scope", "Blocked", "Curriculum mismatch"
+    review_notes: str = ""                             # free notes (e.g. the source page)
+    exercise_id: str = ""                              # "<book>-<section>-<code>", e.g. "TPR22-01-IA05" (see ids.py)
 
 
 @dataclass

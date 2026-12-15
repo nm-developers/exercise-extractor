@@ -4,12 +4,15 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
+from extractor.ids import exercise_ids
 from extractor.models import Exercise, Section, exercise_class_of
 
 
 # Everything set by hand in the viewer (--edit): kept when the extractor or the categorizer rewrites the file.
 CHECKED_FIELDS = ("unit_checked", "topic_checked", "exercise_class_checked",
-                  "statement_check", "statement_fixed", "answer_check", "answer_fixed")
+                  "statement_check", "statement_fixed", "answer_check", "answer_fixed",
+                  "explanation_check", "figures_check", "defect", "severity", "category_exception",
+                  "review_notes")
 
 
 def save_json(sections: list[Section], path: Path) -> None:
@@ -17,12 +20,16 @@ def save_json(sections: list[Section], path: Path) -> None:
     checked unit, topic and class, statement and answer checks and corrections) is kept: copied into the
     new results (matched by section, part and exercise number), so re-running the extractor or the
     categorizer never loses it. Each exercise also gets its class (Practice Test / Topic Exercise) from
-    its section title. (Save the .json before the .txt, so the .txt shows them too.)"""
+    its section title, and its ID ("TPR22-01-IA05", see ids.py). (Save the .json before the .txt, so the
+    .txt shows them too.)"""
     _keep_checked(sections, path)
-    for section in sections:                         # Practice Test Exercise / Topic Exercise
-        for ex in section.exercises:
-            ex.exercise_class = ex.exercise_class or exercise_class_of(section.title)
+    for section, ids in zip(sections, exercise_ids(path.stem, sections)):
+        for ex, exercise_id in zip(section.exercises, ids):
+            ex.exercise_class = ex.exercise_class or exercise_class_of(section.title)  # Practice Test / Topic
+            ex.exercise_id = exercise_id                                              # "TPR22-01-IA05"
     data = [asdict(s) for s in sections]
+    for section in data:                             # the ID first in each exercise, for easy reading
+        section["exercises"] = [{"exercise_id": e.pop("exercise_id"), **e} for e in section["exercises"]]
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -94,7 +101,7 @@ def save_txt(sections: list[Section], path: Path) -> None:
                 lines.append(f"\n--- {part} ---")
             if ex.context:
                 lines.append(f"\n[Context] {ex.context}")
-            lines.append(f"\n{ex.number}. {ex.text}   (p. {ex.page})")
+            lines.append(f"\n{ex.number}. {ex.text}   (p. {ex.page}" + (f", {ex.exercise_id})" if ex.exercise_id else ")"))
             if ex.unit or ex.topic:
                 lines.append(f"   [{ex.unit} | {ex.topic}]")
             if ex.unit_checked or ex.topic_checked:
@@ -104,6 +111,9 @@ def save_txt(sections: list[Section], path: Path) -> None:
                                                          if ex.exercise_class_checked else "]"))
             if ex.statement_check or ex.answer_check:
                 lines.append(f"   [statement: {ex.statement_check or '-'} | answer: {ex.answer_check or '-'}]")
+            details = [d for d in (ex.defect, ex.severity, ex.category_exception) if d]
+            if details or ex.review_notes:
+                lines.append(f"   [review: {' | '.join(details)}" + (f" — {ex.review_notes}]" if ex.review_notes else "]"))
             for image in ex.images:
                 lines.append(f"   [image: {image}]")
             for letter, choice in ex.choices.items():

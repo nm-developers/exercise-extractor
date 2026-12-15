@@ -14,6 +14,7 @@ from pathlib import Path
 import streamlit as st
 from PIL import Image
 
+from extractor.ids import exercise_ids
 from extractor.models import PRACTICE_TEST_CLASS, TOPIC_CLASS
 from viewer.loader import UNCATEGORIZED, class_of, filter_exercises, find_books, load_sections, topic_of, unit_of
 
@@ -215,7 +216,9 @@ def _on_check(json_path, sections, ex, kind, widget):
     OK / Not checked removes it (the corrected field is filled only when there is an error)."""
     value = st.session_state[widget]
     ex[f"{kind}_check"] = "" if value == CHECKS[0] else value
-    if value in ERRORS:
+    if kind not in ("statement", "answer"):
+        pass                                        # explanation: a check only, no corrected version
+    elif value in ERRORS:
         if not ex.get(f"{kind}_fixed"):
             ex[f"{kind}_fixed"] = (
                 {"context": ex.get("context", ""), "text": ex.get("text", ""), "choices": dict(ex.get("choices", {}))}
@@ -226,7 +229,8 @@ def _on_check(json_path, sections, ex, kind, widget):
 
 
 def _on_all_ok(json_path, sections, ex, section_title):
-    """✔ All OK: the automatic unit, topic and class are right, and the statement and answer are correct."""
+    """✔ All OK: the automatic unit, topic and class are right, and the statement, answer, explanation and
+    figures / tables are correct."""
     if ex.get("unit"):
         ex["unit_checked"] = ex["unit"]
     if ex.get("topic"):
@@ -234,6 +238,7 @@ def _on_all_ok(json_path, sections, ex, section_title):
     ex["exercise_class_checked"] = class_of({"exercise_class": ex.get("exercise_class")}, section_title)
     for kind in ("statement", "answer"):
         ex[f"{kind}_check"], ex[f"{kind}_fixed"] = "OK", {}
+    ex["explanation_check"] = ex["figures_check"] = "OK"
     _save(json_path, sections)
 
 
@@ -243,28 +248,8 @@ def _button(column, label_help, key, on_click, args, disabled=False):
 
 
 def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list[dict], section_title: str) -> None:
-    """Unit, topic and class menus with their ✔ buttons, and the statement check."""
-    units = list(dict.fromkeys(t.unit for t in course.topics.values()))
-    unit_now = ex.get("unit_checked", "")
-    topics = [t.label for t in course.topics.values() if not _real(unit_now) or t.unit == unit_now]
-    column1, column2, column3, column4 = st.columns([4, 0.7, 6, 0.7])
-
-    options = [NOT_CHECKED, UNDEFINED, *units]
-    widget = f"unit|{key}|{unit_now}"
-    column1.selectbox("Unit (checked)", options, index=options.index(unit_now) if unit_now in options else 0,
-                      key=widget, on_change=_on_unit, args=(json_path, sections, ex, widget, course))
-    _button(column2, "The categorizer's unit is right", f"ok_unit|{key}", _on_accept,
-            (json_path, sections, ex, "unit", section_title), disabled=not ex.get("unit"))
-
-    topic_now = ex.get("topic_checked", "")
-    options = [NOT_CHECKED, UNDEFINED, *topics]
-    widget = f"topic|{key}|{unit_now}|{topic_now}"
-    column3.selectbox("Topic (checked)", options, index=options.index(topic_now) if topic_now in options else 0,
-                      key=widget, on_change=_on_topic, args=(json_path, sections, ex, widget, course))
-    _button(column4, "The categorizer's topic is right", f"ok_topic|{key}", _on_accept,
-            (json_path, sections, ex, "topic", section_title), disabled=not ex.get("topic"))
-
-    column1, column2, column3, _ = st.columns([4, 0.7, 3, 3.7])
+    """Class, unit and topic: the checked menu with its ✔ button, next to (or below) the LLM's value."""
+    column1, column2, _ = st.columns([4, 0.7, 6.7])
     class_now = ex.get("exercise_class_checked", "")
     options = [NOT_CHECKED, PRACTICE_TEST_CLASS, TOPIC_CLASS]
     widget = f"class|{key}|{class_now}"
@@ -273,7 +258,71 @@ def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list
                       key=widget, on_change=_on_class, args=(json_path, sections, ex, widget))
     _button(column2, "The automatic class is right", f"ok_class|{key}", _on_accept,
             (json_path, sections, ex, "class", section_title))
-    show_check(column3, ex, key, "statement", "Problem statement", json_path, sections)
+
+    units = list(dict.fromkeys(t.unit for t in course.topics.values()))
+    unit_now = ex.get("unit_checked", "")
+    topics = [t.label for t in course.topics.values() if not _real(unit_now) or t.unit == unit_now]
+
+    with st.container(border=True):            # frame: everything about the unit
+        column1, column2, column3 = st.columns([5.7, 5, 0.7])
+        column1.markdown(f"<div style='height:1.75rem'></div><span style='color:gray'>Unit (LLM):</span> "
+                         f"{ex.get('unit') or '—'}", unsafe_allow_html=True)
+        options = [NOT_CHECKED, UNDEFINED, *units]
+        widget = f"unit|{key}|{unit_now}"
+        column2.selectbox("Unit (checked)", options, index=options.index(unit_now) if unit_now in options else 0,
+                          key=widget, on_change=_on_unit, args=(json_path, sections, ex, widget, course))
+        _button(column3, "The LLM's unit is right", f"ok_unit|{key}", _on_accept,
+                (json_path, sections, ex, "unit", section_title), disabled=not ex.get("unit"))
+
+    with st.container(border=True):            # frame: everything about the topic
+        st.markdown(f"<span style='color:gray'>Topic (LLM):</span> {ex.get('topic') or '—'}",
+                    unsafe_allow_html=True)
+        column1, column2, _ = st.columns([10.7, 0.7, 0.01])
+        topic_now = ex.get("topic_checked", "")
+        options = [NOT_CHECKED, UNDEFINED, *topics]
+        widget = f"topic|{key}|{unit_now}|{topic_now}"
+        column1.selectbox("Topic (checked)", options, index=options.index(topic_now) if topic_now in options else 0,
+                          key=widget, on_change=_on_topic, args=(json_path, sections, ex, widget, course))
+        _button(column2, "The LLM's topic is right", f"ok_topic|{key}", _on_accept,
+                (json_path, sections, ex, "topic", section_title), disabled=not ex.get("topic"))
+
+
+def _on_detail(json_path, sections, ex, field, widget, empty):
+    """Review details (figures / tables, primary defect, severity, category exception, notes)."""
+    value = st.session_state[widget]
+    ex[field] = "" if value == empty else value
+    _save(json_path, sections)
+
+
+def _on_details_ok(json_path, sections, ex):
+    """✔ (review details): figures / tables, primary defect, severity and category exception all OK.
+    The notes are kept."""
+    ex["figures_check"] = ex["defect"] = ex["severity"] = ex["category_exception"] = "OK"
+    _save(json_path, sections)
+
+
+def show_review_details(ex: dict, key: str, json_path: Path, sections: list[dict]) -> None:
+    """After the answer box: the review table's other columns, in a frame. Same fields as the table."""
+    from viewer.review import DEFECTS, EXCEPTIONS, FIGURE_CHECKS, SEVERITIES
+    with st.container(border=True):
+        title, corner = st.columns([10, 1.4])
+        title.caption("Review details")
+        corner.button("✔ All OK", key=f"details_ok|{key}", on_click=_on_details_ok, args=(json_path, sections, ex),
+                      help="Figures / tables, primary defect, severity and category exception: OK (notes are kept)")
+        menus = [("Figures / tables", "figures_check", FIGURE_CHECKS, FIGURE_CHECKS[0]),
+                 ("Primary defect", "defect", DEFECTS, ""),
+                 ("Severity", "severity", SEVERITIES, ""),
+                 ("Category exception", "category_exception", EXCEPTIONS, "")]
+        for column, (label, field, options, empty) in zip(st.columns(4), menus):
+            now = ex.get(field, "") or empty
+            options = options if now in options else [*options, now]    # keep an older value visible
+            widget = f"{field}|{key}|{now}"
+            column.selectbox(label, options, index=options.index(now), key=widget,
+                             format_func=lambda o: o or "—", on_change=_on_detail,
+                             args=(json_path, sections, ex, field, widget, empty))
+        widget = f"review_notes|{key}"
+        st.text_input("Notes / source page", ex.get("review_notes", ""), key=widget,
+                      on_change=_on_detail, args=(json_path, sections, ex, "review_notes", widget, ""))
 
 
 def show_check(container, ex: dict, key: str, kind: str, label: str, json_path: Path, sections: list[dict]) -> None:
@@ -327,16 +376,27 @@ if not books_by_subject:
     st.warning(f"No JSON files found in `{folder}/` or its subfolders. Run the extractor first.")
     st.stop()
 
+# A link from the review table ("?book=<path>&ex=<exercise id>") opens the viewer on that exercise.
+target_book = st.query_params.get("book", "")
+target_exercise = st.query_params.get("ex", "")
+target_subject = next((s for s, paths in books_by_subject.items()
+                       if any(p.relative_to(folder).as_posix() == target_book for p in paths)), None)
+
 ALL = "All subjects"
-subject = st.sidebar.selectbox("Subject", [ALL, *books_by_subject])
+subjects = [ALL, *books_by_subject]
+subject = st.sidebar.selectbox("Subject", subjects, index=subjects.index(target_subject) if target_subject else 0)
 if subject == ALL:
     choices = [(s, p) for s, paths in books_by_subject.items() for p in paths]
 else:
     choices = [(subject, p) for p in books_by_subject[subject]]
 
-book_subject, json_path = st.sidebar.selectbox("Book", choices, format_func=lambda c: c[1].stem)
+book_index = next((i for i, (_, p) in enumerate(choices) if p.relative_to(folder).as_posix() == target_book), 0)
+book_subject, json_path = st.sidebar.selectbox("Book", choices, index=book_index, format_func=lambda c: c[1].stem)
 st.sidebar.caption(json_path.stem)          # the full name (long names are cut in the box above)
 sections = load_sections(json_path)
+for _section, _ids in zip(sections, exercise_ids(json_path.stem, sections)):   # older files have no IDs
+    for _ex, _id in zip(_section["exercises"], _ids):
+        _ex.setdefault("exercise_id", _id)
 course = None
 if EDIT:
     courses = _courses()
@@ -354,12 +414,17 @@ if not sections:
     st.stop()
 
 section_titles = [f"{s['title']} ({len(s['exercises'])})" for s in sections]
-column1, column2 = st.sidebar.columns(2)
-section_index = column1.selectbox("Section", range(len(sections)), format_func=lambda i: section_titles[i])
+target_section = next((i for i, s in enumerate(sections)
+                       if any(e.get("exercise_id") == target_exercise for e in s["exercises"])),
+                      int(st.query_params.get("section", 0)) if str(st.query_params.get("section", "0")).isdigit() else 0)
+section_index = st.sidebar.selectbox("Section", range(len(sections)), format_func=lambda i: section_titles[i],
+                                     index=min(target_section, len(sections) - 1))
 section = sections[section_index]
 
+column1, column2 = st.sidebar.columns(2)
 parts = sorted({ex["part"] for ex in section["exercises"] if ex.get("part")})
-part = column2.selectbox("Part", ["All", *parts]) if parts else column2.selectbox("Part", ["All"], disabled=True)
+part = column1.selectbox("Part", ["All", *parts]) if parts else column1.selectbox("Part", ["All"], disabled=True)
+exercise_class = column2.selectbox("Exercise class", ["All", PRACTICE_TEST_CLASS, TOPIC_CLASS])
 
 
 def _ordered(names: set[str]) -> list[str]:
@@ -368,88 +433,120 @@ def _ordered(names: set[str]) -> list[str]:
     return sorted(names - {UNCATEGORIZED}, key=numbers) + ([UNCATEGORIZED] if UNCATEGORIZED in names else [])
 
 
-exercise_class = st.sidebar.selectbox("Exercise class", ["All", PRACTICE_TEST_CLASS, TOPIC_CLASS])
 unit = st.sidebar.selectbox("Unit", ["All", *_ordered({unit_of(ex) for ex in section["exercises"]})])
 topics = {topic_of(ex) for ex in section["exercises"] if unit == "All" or unit_of(ex) == unit}
 topic = st.sidebar.selectbox("Topic", ["All", *_ordered(topics)])
 
-# --- Overview -----------------------------------------------------------------
-st.title(section["title"])
-st.caption(f"{book_subject} · {json_path.stem} · pages {section['start_page']}–{section['end_page']}")
+# --- Views (edit mode): exercises, and the review table ----------------------------
+# A switch instead of st.tabs, so the review table's "Go" can jump to the exercise view.
+if EDIT:
+    from viewer.review import EXERCISES_VIEW, REVIEW_VIEW
+    from viewer.review import show as show_review
+    view = st.radio("View", [EXERCISES_VIEW, REVIEW_VIEW], horizontal=True, key="view",
+                    label_visibility="collapsed")
+    if view == REVIEW_VIEW:
+        show_review(json_path, sections, lambda: _save(json_path, sections),
+                    json_path.relative_to(folder).as_posix())
+        st.stop()
+tab_exercises = st.container()
 
-total = sum(len(s["exercises"]) for s in sections)
-col1, col2, col3 = st.columns(3)
-col1.metric("Exercises in this section", len(section["exercises"]))
-col2.metric("Exercises in this book", total)
-col3.metric("Sections in this book", len(sections))
+with tab_exercises:
+    # --- Overview -----------------------------------------------------------------
+    st.title(section["title"])
+    st.caption(f"{book_subject} · {json_path.stem} · pages {section['start_page']}–{section['end_page']}")
 
-# --- Exercises ----------------------------------------------------------------
-exercises = filter_exercises(section["exercises"], None if part == "All" else part,
-                             unit=None if unit == "All" else unit, topic=None if topic == "All" else topic,
-                             exercise_class=None if exercise_class == "All" else exercise_class,
-                             section_title=section["title"])
-st.write(f"Showing **{len(exercises)}** exercise(s)")
+    total = sum(len(s["exercises"]) for s in sections)
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Exercises in this section", len(section["exercises"]))
+    col2.metric("Exercises in this book", total)
+    col3.metric("Sections in this book", len(sections))
 
-current_part = None
-for ex in exercises:
-    if ex.get("part") and ex["part"] != current_part:
-        current_part = ex["part"]
-        st.subheader(current_part)
+    # --- Exercises ----------------------------------------------------------------
+    exercises = filter_exercises(section["exercises"], None if part == "All" else part,
+                                 unit=None if unit == "All" else unit, topic=None if topic == "All" else topic,
+                                 exercise_class=None if exercise_class == "All" else exercise_class,
+                                 section_title=section["title"])
+    if target_exercise and any(e.get("exercise_id") == target_exercise for e in section["exercises"]):
+        exercises = [e for e in section["exercises"] if e.get("exercise_id") == target_exercise]
+        info, button = st.columns([5, 1.4])
+        info.info(f"From the review table: exercise **{target_exercise}** only.")
+        if button.button("Show the whole section"):
+            del st.query_params["ex"]
+            st.query_params["section"] = str(section_index)
+            st.rerun()
+    st.write(f"Showing **{len(exercises)}** exercise(s)")
 
-    with st.container(border=True):
-        key = f"{json_path.stem}|{section_index}|{next(i for i, e in enumerate(section['exercises']) if e is ex)}"
-        header, corner = st.columns([10, 1.4]) if course is not None else (st.container(), None)
-        header.markdown(f"**{ex['number']}.** &nbsp; <span style='color:gray'>page {ex['page']}</span>",
-                        unsafe_allow_html=True)
-        tag = f"{unit_of(ex)} · {topic_of(ex)}" if ex.get("topic") else UNCATEGORIZED
-        header.caption(f"🏷 {tag} · {ex.get('exercise_class') or class_of(ex, section['title'])}")
-        if corner is not None:
-            corner.button("✔ All OK", key=f"all_ok|{key}", on_click=_on_all_ok,
-                          args=(json_path, sections, ex, section["title"]),
-                          help="Everything is right: unit, topic and class as shown, statement and answer OK")
-        if course is not None:
-            show_check_menus(ex, key, course, json_path, sections, section["title"])
-            if ex.get("statement_check") in ERRORS:
-                show_statement_editor(ex, key, json_path, sections)
-        else:
-            checked = [f"Unit: {ex['unit_checked']}" if ex.get("unit_checked") else "",
-                       f"Topic: {ex['topic_checked']}" if ex.get("topic_checked") else "",
-                       f"Class: {ex['exercise_class_checked']}" if ex.get("exercise_class_checked") else "",
-                       f"Statement: {ex['statement_check']}" if ex.get("statement_check") else "",
-                       f"Answer: {ex['answer_check']}" if ex.get("answer_check") else ""]
-            if any(checked):
-                st.caption("✔ Checked — " + " · ".join(c for c in checked if c))
+    current_part = None
+    for ex in exercises:
+        if ex.get("part") and ex["part"] != current_part:
+            current_part = ex["part"]
+            st.subheader(current_part)
 
-        # The corrected version (if any) is shown instead of the extracted one.
-        statement = {"context": ex.get("context", ""), "text": ex["text"], "choices": ex.get("choices", {}),
-                     **(ex.get("statement_fixed") or {})}
-        answer = {"answer": ex.get("answer", ""), "explanation": ex.get("explanation", ""),
-                  **(ex.get("answer_fixed") or {})}
-        if statement["context"]:
-            st.info(as_markdown(statement["context"]))
-        if statement["text"].strip() or ex.get("images"):
-            show_with_images(statement["text"], ex.get("images", []), json_path.parent,
-                             elsewhere=" ".join(statement["choices"].values()))
-        else:
-            st.markdown("_(no text — probably an image in the PDF)_")
-        for letter, choice in statement["choices"].items():
-            if IMAGE_MARKER.search(choice):
-                marked_images = [i for i in ex.get("images", []) if f"[[IMG:{Path(i).stem}]]" in choice]
-                show_with_images(f"**({letter})** {choice}", marked_images, json_path.parent)
+        with st.container(border=True):
+            key = f"{json_path.stem}|{section_index}|{next(i for i, e in enumerate(section['exercises']) if e is ex)}"
+            header, corner = st.columns([10, 1.4]) if course is not None else (st.container(), None)
+            header.markdown(f"**{ex['number']}.** &nbsp; <span style='color:gray'>page {ex['page']}</span>",
+                            unsafe_allow_html=True)
+            if course is None:                  # in edit mode, unit, topic and class are in the menus below
+                tag = f"{unit_of(ex)} · {topic_of(ex)}" if ex.get("topic") else UNCATEGORIZED
+                header.caption(f"🏷 {tag} · {ex.get('exercise_class') or class_of(ex, section['title'])}")
+            if corner is not None:
+                corner.button("✔ All OK", key=f"all_ok|{key}", on_click=_on_all_ok,
+                              args=(json_path, sections, ex, section["title"]),
+                              help="Everything is right: unit, topic and class as shown, statement and answer OK")
+            if course is not None:
+                show_check_menus(ex, key, course, json_path, sections, section["title"])
+                show_check(st.columns([4, 7.4])[0], ex, key, "statement", "Problem statement", json_path, sections)
+                if ex.get("statement_check") in ERRORS:
+                    show_statement_editor(ex, key, json_path, sections)
             else:
-                st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
-        if course is not None:
-            show_check(st.columns([3, 7.4])[0], ex, key, "answer", "Answer", json_path, sections)
-            if ex.get("answer_check") in ERRORS:
-                show_answer_editor(ex, key, json_path, sections)
-                answer = {**answer, **(ex.get("answer_fixed") or {})}
-        if answer["answer"] or answer["explanation"]:
-            with st.expander("Show answer"):
-                if answer["answer"]:
-                    st.success(f"Answer: ({answer['answer']})")
-                show_with_images(answer["explanation"], ex.get("explanation_images", []), json_path.parent,
-                                 steps=True)
+                checked = [f"Unit: {ex['unit_checked']}" if ex.get("unit_checked") else "",
+                           f"Topic: {ex['topic_checked']}" if ex.get("topic_checked") else "",
+                           f"Class: {ex['exercise_class_checked']}" if ex.get("exercise_class_checked") else "",
+                           f"Statement: {ex['statement_check']}" if ex.get("statement_check") else "",
+                           f"Answer: {ex['answer_check']}" if ex.get("answer_check") else ""]
+                if any(checked):
+                    st.caption("✔ Checked — " + " · ".join(c for c in checked if c))
 
-# --- Raw JSON (useful for debugging the extractor) -----------------------------
-with st.expander("Show raw JSON for this section"):
-    st.json(section, expanded=False)
+            # The corrected version (if any) is shown instead of the extracted one.
+            statement = {"context": ex.get("context", ""), "text": ex["text"], "choices": ex.get("choices", {}),
+                         **(ex.get("statement_fixed") or {})}
+            answer = {"answer": ex.get("answer", ""), "explanation": ex.get("explanation", ""),
+                      **(ex.get("answer_fixed") or {})}
+            if statement["context"]:
+                st.info(as_markdown(statement["context"]))
+            if statement["text"].strip() or ex.get("images"):
+                show_with_images(statement["text"], ex.get("images", []), json_path.parent,
+                                 elsewhere=" ".join(statement["choices"].values()))
+            else:
+                st.markdown("_(no text — probably an image in the PDF)_")
+            for letter, choice in statement["choices"].items():
+                if IMAGE_MARKER.search(choice):
+                    marked_images = [i for i in ex.get("images", []) if f"[[IMG:{Path(i).stem}]]" in choice]
+                    show_with_images(f"**({letter})** {choice}", marked_images, json_path.parent)
+                else:
+                    st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
+            if course is not None:
+                # Edit mode: the answer box is always there, with each check right above what it checks.
+                with st.expander("Show answer"):
+                    show_check(st.columns([4, 7.4])[0], ex, key, "answer", "Answer", json_path, sections)
+                    if ex.get("answer_check") in ERRORS:
+                        show_answer_editor(ex, key, json_path, sections)
+                        answer = {**answer, **(ex.get("answer_fixed") or {})}
+                    if answer["answer"]:
+                        st.success(f"Answer: ({answer['answer']})")
+                    show_check(st.columns([4, 7.4])[0], ex, key, "explanation", "Explanation", json_path, sections)
+                    if answer["explanation"]:
+                        show_with_images(answer["explanation"], ex.get("explanation_images", []),
+                                         json_path.parent, steps=True)
+                show_review_details(ex, key, json_path, sections)
+            elif answer["answer"] or answer["explanation"]:
+                with st.expander("Show answer"):
+                    if answer["answer"]:
+                        st.success(f"Answer: ({answer['answer']})")
+                    show_with_images(answer["explanation"], ex.get("explanation_images", []), json_path.parent,
+                                     steps=True)
+
+    # --- Raw JSON (useful for debugging the extractor) -----------------------------
+    with st.expander("Show raw JSON for this section"):
+        st.json(section, expanded=False)
