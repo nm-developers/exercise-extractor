@@ -1,7 +1,8 @@
 """Review table (viewer edit mode, "📋 Review table" tab): one row per exercise of the book, with the
 columns of the "exercise_review" sheet of AP_Exercise_Validation_Populated.xlsx (without Exercise ID,
 Book ID and JSON page) plus Unit status and Topic status. Ticking "Go" (first column) opens the exercise
-in the 📖 Exercises view, in the same browser tab.
+in the 📖 Exercises view, in the same browser tab. "🔎 Filters" above the table works like Excel's filters:
+choose columns, then the values to show.
 
 Soft teal columns are information about the exercise (read-only); Unit status and Topic status come from
 the unit/topic checks in the exercise view (read-only); the others are edited here or in the exercise view
@@ -100,14 +101,17 @@ def _rows(sections: list[dict]) -> tuple[pd.DataFrame, list[tuple[int, int]]]:
 
 
 def set_check(ex: dict, kind: str, value: str) -> None:
-    """Statement/answer check, as in the exercise view: an error starts the corrected version from the
-    extracted text; OK / Not checked removes it."""
+    """Statement / answer / explanation check, here and in the exercise view. An error starts the corrected
+    version from the extracted text (which is never changed); OK / Not checked removes it."""
     ex[f"{kind}_check"] = "" if value == CHECKS[0] else value
     if value in ERRORS:
         if not ex.get(f"{kind}_fixed"):
-            ex[f"{kind}_fixed"] = (
-                {"context": ex.get("context", ""), "text": ex.get("text", ""), "choices": dict(ex.get("choices", {}))}
-                if kind == "statement" else {"answer": ex.get("answer", ""), "explanation": ex.get("explanation", "")})
+            ex[f"{kind}_fixed"] = {
+                "statement": lambda: {"context": ex.get("context", ""), "text": ex.get("text", ""),
+                                      "choices": dict(ex.get("choices", {}))},
+                "answer": lambda: {"answer": ex.get("answer", "")},
+                "explanation": lambda: {"explanation": ex.get("explanation", "")},
+            }[kind]()
     else:
         ex[f"{kind}_fixed"] = {}
 
@@ -130,7 +134,7 @@ def _on_edit(key: str, sections: list[dict], where: list[tuple[int, int]], save,
             if column != "Go":
                 edited = True
             field = EDITABLE.get(column)
-            if field in ("statement_check", "answer_check"):
+            if field in ("statement_check", "answer_check", "explanation_check"):
                 set_check(ex, field.split("_")[0], value or CHECKS[0])
             elif field in STATUS_FIELDS:
                 ex[field] = "" if (value or CHECKS[0]) == CHECKS[0] else value
@@ -143,6 +147,32 @@ def _on_edit(key: str, sections: list[dict], where: list[tuple[int, int]], save,
         st.session_state["review_version"] = st.session_state.get("review_version", 0) + 1
 
 
+FILTERABLE = ["Section title", "Part (as extracted)", "Record type", "Answer present?", "Explanation present?",
+              "Unit status", "Topic status", "Statement status", "Answer status", "Explanation status",
+              "Figures / tables status", "Primary defect", "Severity", "Category exception",
+              "Extraction review status"]
+
+
+def _filtered(table: pd.DataFrame, where: list[tuple[int, int]], book: str):
+    """Filters like Excel's: pick columns, then the values to show in each one. Returns the rows left,
+    where each one comes from, and a signature of the filters (part of the table's key)."""
+    with st.expander("🔎 Filters", expanded=bool(st.session_state.get(f"filter_columns|{book}"))):
+        columns = st.multiselect("Filter by column", FILTERABLE, key=f"filter_columns|{book}")
+        mask = pd.Series(True, index=table.index)
+        signature = []
+        for column, box in zip(columns, st.columns(min(len(columns), 4) or 1) * len(columns)):
+            values = [v for v in dict.fromkeys(table[column].astype(str))]
+            chosen = box.multiselect(column, values, key=f"filter|{book}|{column}",
+                                     placeholder="All")
+            if chosen:
+                mask &= table[column].astype(str).isin(chosen)
+                signature.append(f"{column}={'+'.join(chosen)}")
+        if columns:
+            st.caption(f"{int(mask.sum())} of {len(table)} exercises")
+    kept = [i for i, keep in enumerate(mask) if keep]
+    return table[mask].reset_index(drop=True), [where[i] for i in kept], abs(hash("|".join(signature)))
+
+
 def show(json_path, sections: list[dict], save, book_link: str) -> None:
     """The review tab. `save()` writes `sections` back to the book's .json; `book_link`: the .json path
     inside the output folder (the "Go" links open the exercise view on each exercise, in a new tab)."""
@@ -150,7 +180,11 @@ def show(json_path, sections: list[dict], save, book_link: str) -> None:
     if table.empty:
         st.info("This book has no exercises.")
         return
-    key = f"review|{json_path.stem}|{st.session_state.get('review_version', 0)}"
+    table, where, signature = _filtered(table, where, json_path.stem)
+    if table.empty:
+        st.info("No exercise matches these filters.")
+        return
+    key = f"review|{json_path.stem}|{st.session_state.get('review_version', 0)}|{signature}"
     style = table.style
     styled = (getattr(style, "map", None) or style.applymap)(lambda _: TEAL, subset=INFO_COLUMNS)  # pandas 2.1+ / older
     st.data_editor(

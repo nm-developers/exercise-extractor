@@ -11,7 +11,7 @@ from extractor.models import Exercise, Section, exercise_class_of
 # Everything set by hand in the viewer (--edit): kept when the extractor or the categorizer rewrites the file.
 CHECKED_FIELDS = ("unit_checked", "topic_checked", "exercise_class_checked",
                   "statement_check", "statement_fixed", "answer_check", "answer_fixed",
-                  "explanation_check", "figures_check", "defect", "severity", "category_exception",
+                  "explanation_check", "explanation_fixed", "figures_check", "defect", "severity", "category_exception",
                   "review_notes")
 
 
@@ -27,6 +27,7 @@ def save_json(sections: list[Section], path: Path) -> None:
         for ex, exercise_id in zip(section.exercises, ids):
             ex.exercise_class = ex.exercise_class or exercise_class_of(section.title)  # Practice Test / Topic
             ex.exercise_id = exercise_id                                              # "TPR22-01-IA05"
+            ex.choices = dict(sorted(ex.choices.items()))   # (A), (B), (C), (D), even if read column by column
     data = [asdict(s) for s in sections]
     for section in data:                             # the ID first in each exercise, for easy reading
         section["exercises"] = [{"exercise_id": e.pop("exercise_id"), **e} for e in section["exercises"]]

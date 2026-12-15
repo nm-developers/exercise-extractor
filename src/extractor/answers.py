@@ -83,9 +83,45 @@ def attach_answers(sections: list[Section], answers: Answers) -> int:
                     # No options, and the text continues in lowercase: the "letter" was just
                     # the first word of a sentence (e.g. "A function is..."), not an answer.
                     explanation, letter = f"{letter} {explanation}".strip(), ""
+                elif letter == "A" and ex.choices and explanation[:1].islower() and \
+                        _same_start(ex.text, f"A {explanation}"):
+                    # "16. A A rectangular garden..." read as "16. A rectangular garden...": the explanation
+                    # repeats the question, which starts with "A", so the answer "A" was also its first word.
+                    explanation = f"A {explanation}"
+                explanation = clean_explanation(explanation, ex.text)
                 ex.answer, ex.explanation, ex.explanation_images = letter, explanation, list(images)
                 matched += 1
     return matched
+
+
+MATH_SPAN = re.compile(r"\$[^$\n]+\$")
+REPEATED_FORMULA = re.compile(r"(\$[^$\n]+\$)(\s*\1)+")
+LIMIT_VARIABLE = re.compile(r"\\lim_\{\s*([a-z])\s*\\to")
+# A table row with text after its last "|": the next paragraph (often from the next page) joined to it.
+TEXT_AFTER_TABLE = re.compile(r"(?m)^(\|.*\|)[ \t]+([^|\s][^|\n]*)$")
+LONE_LETTER = r"(?<![\\A-Za-z]){}(?![A-Za-z])"
+
+
+def clean_explanation(explanation: str, question: str) -> str:
+    """Fix OCR slips in an explanation:
+    - a paragraph joined to the last row of a table ("| 8 | 9/2 | Therefore, ...") -> on its own line;
+    - the same formula twice in a row ("$f'(x) = ...$ $f'(x) = ...$") -> once;
+    - "h" read as "b" in a limit: the question has "lim_{h->0}" and no "b", but the explanation has
+      "lim_{b->0}" -> every lone "b" in the explanation's formulas becomes "h"."""
+    explanation = REPEATED_FORMULA.sub(r"\1", explanation)
+    explanation = TEXT_AFTER_TABLE.sub("\\1\n\\2", explanation)
+    asked = {m.group(1) for m in LIMIT_VARIABLE.finditer(question)}
+    used = {m.group(1) for m in LIMIT_VARIABLE.finditer(explanation)}
+    question_math = " ".join(MATH_SPAN.findall(question))
+    if "h" in asked and "b" in used and not re.search(LONE_LETTER.format("b"), question_math):
+        explanation = MATH_SPAN.sub(lambda m: re.sub(LONE_LETTER.format("b"), "h", m.group(0)), explanation)
+    return explanation
+
+
+def _same_start(a: str, b: str, length: int = 25) -> bool:
+    """Do both texts start with the same words (ignoring spaces and case)?"""
+    squash = lambda t: re.sub(r"\s+", "", t).lower()[:length]
+    return len(squash(a)) >= 10 and squash(a) == squash(b)
 
 
 def _split_by_chapter(pages: list[tuple[int, str]], default: GroupKey | None):

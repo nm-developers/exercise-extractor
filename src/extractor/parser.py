@@ -145,6 +145,8 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
                 s.current.choices[s.current_choice] += f" {marker}"
             else:
                 s.current.text += f"\n{marker}"
+        elif s.images_to_current and s.current is None:
+            pass        # explanations: an image before the first answer (answer key, chapter opener) is dropped
         else:
             s.pending_images.append(m.group(1))
         return
@@ -155,6 +157,8 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
         if SUBPART_LABEL.search(line) and s.parts and s.parts[-1][0] == numeral:
             # "SECTION I, Part B" right after Section I: same section, numbering continues;
             # the next exercises get this label. Its instructions follow: skip them.
+            if s.current is None and s.expected_number() == 1:
+                s.pending_images = []          # no exercise yet: images before it belong to the instructions
             s.finish_current()
             s.collecting_context = False
             s.subpart = line

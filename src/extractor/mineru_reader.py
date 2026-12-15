@@ -36,6 +36,10 @@ IMAGE_DPI = 200            # MinerU crops figures from pages rendered at 200 dpi
 EMBEDDED_IMAGE = re.compile(r"!\[[^\]]*\]\(data:image/[\w+]+;base64,([A-Za-z0-9+/=\s]+)\)")
 OTHER_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")                  # a link to an image file: not kept
 DISPLAY_MATH = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+# MinerU's "image analysis" adds its own description of a figure after it (a guessed table of a graph,
+# the words it read in a drawing) in a <details> block. It is not in the book (and often wrong): removed.
+IMAGE_ANALYSIS = re.compile(r"<details>.*?</details>", re.DOTALL | re.IGNORECASE)
+TEXT_GROUP = re.compile(r"(\\text\s*\{[^{}]*\})")             # \text{At } in a formula: spaces kept
 HTML_TABLE = re.compile(r"<table.*?</table>", re.DOTALL | re.IGNORECASE)
 HEADING = re.compile(r"^#{1,6}\s+")
 INLINE_MATH = re.compile(r"(\$[^$]+\$)")
@@ -105,7 +109,8 @@ class MineruBook:
                 raise RuntimeError('MinerU is not installed. Run: pip install -e ".[mineru]"') from None
             # parse_mode="ocr": always read the page images (a scanned book's own text layer is often poor).
             # Local only: the remote service (which would upload the book) is never used.
-            self._parser = MinerUParser(tier=self.tier, parse_mode="ocr")
+            # image_analysis=False: no made-up descriptions of figures (see IMAGE_ANALYSIS).
+            self._parser = MinerUParser(tier=self.tier, parse_mode="ocr", image_analysis=False)
         page_range = ",".join(f"{a}-{b}" if a != b else f"{a}" for a, b in _runs(numbers))
         result = self._parser.parse(self.pdf_path, page_range=page_range)
         return _markdown_by_page(result, numbers)
@@ -165,10 +170,11 @@ def markdown_to_text(markdown: str, page_number: int, images: dict[str, bytes], 
         images[image_id] = png
         return "\n\n" + IMAGE_MARKER.format(image_id + (":inline" if small else "")) + "\n\n"
 
-    text = EMBEDDED_IMAGE.sub(image, markdown)
+    text = IMAGE_ANALYSIS.sub("", markdown)          # (also in pages cached before image_analysis=False)
+    text = EMBEDDED_IMAGE.sub(image, text)
     text = OTHER_IMAGE.sub("", text)
     text = HTML_TABLE.sub(lambda m: "\n\n" + _html_table(m.group(0)) + "\n\n", text)
-    text = DISPLAY_MATH.sub(lambda m: "\n\n$\\displaystyle " + normalize_latex(m.group(1)) + "$\n\n", text)
+    text = DISPLAY_MATH.sub(lambda m: "\n\n$\\displaystyle " + _normalize(m.group(1)) + "$\n\n", text)
 
     lines: list[str] = []
     for raw in text.split("\n"):
@@ -188,6 +194,13 @@ def markdown_to_text(markdown: str, page_number: int, images: dict[str, bytes], 
     while lines and lines[-1] == PARAGRAPH_MARKER:
         lines.pop()
     return "\n".join(lines) + "\n"
+
+
+def _normalize(latex: str) -> str:
+    """normalize_latex (drops MinerU's spaces between tokens), but the words inside \\text{...} keep their
+    spaces: "\\text{At } x = 0" stays readable ("At x = 0", not "Atx=0")."""
+    parts = TEXT_GROUP.split(latex)
+    return "".join(p if i % 2 else normalize_latex(p) for i, p in enumerate(parts))
 
 
 def _png(data: str) -> tuple[bytes | None, bool]:

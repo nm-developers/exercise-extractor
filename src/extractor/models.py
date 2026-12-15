@@ -39,7 +39,8 @@ class Exercise:
     statement_check: str = ""
     statement_fixed: dict = field(default_factory=dict)  # {"context": ..., "text": ..., "choices": {...}}
     answer_check: str = ""
-    answer_fixed: dict = field(default_factory=dict)     # {"answer": ..., "explanation": ...}
+    answer_fixed: dict = field(default_factory=dict)     # {"answer": ...}
+    explanation_fixed: dict = field(default_factory=dict)  # {"explanation": ...} (when explanation_check is an error)
     # Review table (viewer --edit): more checks ("", "OK", "Error (extraction)", "Error (source)") and details.
     explanation_check: str = ""
     figures_check: str = ""                            # figures / tables

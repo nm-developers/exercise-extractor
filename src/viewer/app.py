@@ -44,12 +44,17 @@ LATEX_SPAN = re.compile(r"\$([^$\n]+)\$")
 LATEX_HINT = re.compile(r"[\\^_{}]")
 
 
+IMAGE_ANALYSIS = re.compile(r"<details>.*?</details>", re.DOTALL | re.IGNORECASE)
+
+
 def as_markdown(text: str) -> str:
     """Make extracted text safe for Markdown, keeping line breaks.
 
     LaTeX formulas between $...$ are kept so Streamlit renders them as real formulas;
     any other "$" (e.g. "$5") is escaped so it is shown as a plain dollar sign.
     """
+    text = IMAGE_ANALYSIS.sub("", text)      # MinerU's own descriptions of figures (not in the book)
+    text = TEXT_AFTER_TABLE.sub("\\1\n\\2", text)   # "| 8 | 9/2 | Therefore, ..." -> the row, then the text
     parts, last = [], 0
     for m in LATEX_SPAN.finditer(text):
         if not (LATEX_HINT.search(m.group(1)) or _looks_like_math(m, text)):
@@ -59,11 +64,16 @@ def as_markdown(text: str) -> str:
         last = m.end()
     parts.append(text[last:].replace("$", r"\$"))
     markdown_text = "".join(parts).replace("\n", "  \n")
-    # A table (rows "| a | b |", from MinerU) needs an empty line before it.
+    # A table (rows "| a | b |", from MinerU) needs an empty line before it, and one after it: otherwise
+    # the next paragraph is shown as one more row of the table.
+    markdown_text = TABLE_END.sub(r"\1\n\n", markdown_text)
     return TABLE_START.sub("\n\n", markdown_text)
 
 
+# A table row with text after its last "|": the next paragraph (often from the next page) joined to it.
+TEXT_AFTER_TABLE = re.compile(r"(?m)^(\|.*\|)[ \t]+([^|\s][^|\n]*)$")
 TABLE_START = re.compile(r"  \n(?=\|.*\|\s*\n\|\s*-{3})")
+TABLE_END = re.compile(r"(?m)^(\|.*\|)[ \t]*  \n(?!\|)")
 
 
 def _looks_like_math(m: re.Match, text: str) -> bool:
@@ -76,12 +86,25 @@ def _looks_like_math(m: re.Match, text: str) -> bool:
 STEP = re.compile(r"\s*\b(Step\s+\d+\s*:)")
 
 
-PART_LABEL = re.compile(r"(?m)^\(([a-z])\)")
+PART_LABEL = re.compile(r"(?m)^\(([a-z]|ii|iii|iv|vi|vii|viii)\)")     # parts (a)... and sub-items (ii)...
 
 
-def with_part_labels(markdown_text: str) -> str:
-    """Parts of a question, "(a)", "(b)"... at the start of a line, in bold."""
-    return PART_LABEL.sub(r"**(\1)**", markdown_text)
+def with_part_labels(markdown_text: str, separated: bool = False, first: bool = True, before: str = "") -> str:
+    """Parts of a question, "(a)", "(b)"... at the start of a line, in bold. `separated` (answers): a thin
+    grey line before each part (except at the very start of the text, `first`). Only a real part gets the
+    line: "(a)", or a letter whose previous letter is a part earlier in the text (`before`: the text of the
+    earlier chunks). So "(i)" after "(b)" is a sub-item (roman numeral, like "(ii)"), not part (i)."""
+    def label(m: re.Match) -> str:
+        letter = m.group(1)
+        earlier = before + "\n" + markdown_text[:m.start()]
+        is_part = letter == "a" or len(letter) == 1 and re.search(rf"(?m)^(\*\*)?\({chr(ord(letter) - 1)}\)", earlier)
+        if separated and is_part and not (first and m.start() == 0):
+            return f"\n\n{PART_SEPARATOR}\n\n**({letter})**"
+        return f"**({letter})**"
+    return PART_LABEL.sub(label, markdown_text)
+
+
+PART_SEPARATOR = "---"      # Markdown: a thin grey line
 
 
 def with_step_lines(markdown_text: str) -> str:
@@ -128,7 +151,8 @@ def show_with_images(text: str, images: list[str], base: Path, steps: bool = Fal
             if chunk in by_id:
                 show_image(base / by_id[chunk])
         elif chunk.strip():
-            markdown_text = with_part_labels(as_markdown(chunk.strip()))
+            markdown_text = with_part_labels(as_markdown(chunk.strip()), separated=steps, first=i == 0,
+                                             before="\n".join(chunks[:i:2]))
             st.markdown(with_step_lines(markdown_text) if steps else markdown_text)
     marked = set(IMAGE_MARKER.findall(text + " " + elsewhere))
     for image_id, image in by_id.items():
@@ -142,6 +166,7 @@ def show_with_images(text: str, images: list[str], base: Path, steps: bool = Fal
 # version can be typed in and is saved separately (the extracted text is never changed).
 # Widget keys include the current saved value, so a menu always shows what is saved.
 UNDEFINED = "Undefined"
+SAVED = " · corrected ✓"                       # menu label of an error whose correction is saved
 CHECKS = ["Not checked", "OK", "Error (extraction)", "Error (source)"]
 ERRORS = CHECKS[2:]
 CHOICE_LINE = re.compile(r"^\(([A-Z])\)\s*(.*)$")
@@ -185,10 +210,11 @@ def _on_unit(json_path, sections, ex, widget, course):
 
 
 def _on_topic(json_path, sections, ex, widget, course):
+    """The topic decides the unit: a checked topic sets the checked unit to the topic's unit."""
     value = st.session_state[widget]
     ex["topic_checked"] = "" if value == NOT_CHECKED else value
-    if _real(ex["topic_checked"]) and not ex.get("unit_checked"):
-        ex["unit_checked"] = _unit_of_topic(course, ex["topic_checked"])
+    if _real(ex["topic_checked"]):
+        ex["unit_checked"] = _unit_of_topic(course, ex["topic_checked"]) or ex.get("unit_checked", "")
     _save(json_path, sections)
 
 
@@ -198,34 +224,37 @@ def _on_class(json_path, sections, ex, widget):
     _save(json_path, sections)
 
 
-def _on_accept(json_path, sections, ex, what, section_title):
-    """✔: the automatic value is right — copy it into the checked field."""
+def _on_accept(json_path, sections, ex, what, section_title, course=None):
+    """✔: the automatic value is right — copy it into the checked field (a topic sets its unit too)."""
     if what == "unit":
         ex["unit_checked"] = ex.get("unit", "")
     elif what == "topic":
         ex["topic_checked"] = ex.get("topic", "")
-        if not ex.get("unit_checked"):
-            ex["unit_checked"] = ex.get("unit", "")
+        unit = _unit_of_topic(course, ex["topic_checked"]) if course is not None else ""
+        ex["unit_checked"] = unit or ex.get("unit", "")
     else:
         ex["exercise_class_checked"] = class_of({"exercise_class": ex.get("exercise_class")}, section_title)
     _save(json_path, sections)
 
 
-def _on_check(json_path, sections, ex, kind, widget):
-    """Statement or answer check. An error starts the corrected version from the extracted text;
+def _on_check(json_path, sections, ex, kind, widget, key):
+    """Statement, answer or explanation check. An error starts the corrected version from the extracted
+    text and opens its edit boxes (also when an error is chosen again for an already corrected text);
     OK / Not checked removes it (the corrected field is filled only when there is an error)."""
+    from viewer.review import set_check
     value = st.session_state[widget]
-    ex[f"{kind}_check"] = "" if value == CHECKS[0] else value
-    if kind not in ("statement", "answer"):
-        pass                                        # explanation: a check only, no corrected version
-    elif value in ERRORS:
-        if not ex.get(f"{kind}_fixed"):
-            ex[f"{kind}_fixed"] = (
-                {"context": ex.get("context", ""), "text": ex.get("text", ""), "choices": dict(ex.get("choices", {}))}
-                if kind == "statement" else {"answer": ex.get("answer", ""), "explanation": ex.get("explanation", "")})
-    else:
-        ex[f"{kind}_fixed"] = {}
+    if value.endswith(SAVED):
+        return                                     # the current, already corrected, state
+    set_check(ex, kind, value)
+    st.session_state[f"editing|{kind}|{key}"] = value in ERRORS
     _save(json_path, sections)
+
+
+def _editing(ex: dict, key: str, kind: str) -> bool:
+    """Are the edit boxes of this statement / answer / explanation open? They open when an error is
+    chosen and close when the correction is saved. (After a restart: open only if nothing is saved yet.)"""
+    return ex.get(f"{kind}_check") in ERRORS and st.session_state.get(f"editing|{kind}|{key}",
+                                                                       not ex.get(f"{kind}_fixed"))
 
 
 def _on_all_ok(json_path, sections, ex, section_title):
@@ -236,9 +265,9 @@ def _on_all_ok(json_path, sections, ex, section_title):
     if ex.get("topic"):
         ex["topic_checked"] = ex["topic"]
     ex["exercise_class_checked"] = class_of({"exercise_class": ex.get("exercise_class")}, section_title)
-    for kind in ("statement", "answer"):
+    for kind in ("statement", "answer", "explanation"):
         ex[f"{kind}_check"], ex[f"{kind}_fixed"] = "OK", {}
-    ex["explanation_check"] = ex["figures_check"] = "OK"
+    ex["figures_check"] = "OK"
     _save(json_path, sections)
 
 
@@ -261,7 +290,7 @@ def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list
 
     units = list(dict.fromkeys(t.unit for t in course.topics.values()))
     unit_now = ex.get("unit_checked", "")
-    topics = [t.label for t in course.topics.values() if not _real(unit_now) or t.unit == unit_now]
+    topics = [t.label for t in course.topics.values()]      # all of them: the topic decides the unit
 
     with st.container(border=True):            # frame: everything about the unit
         column1, column2, column3 = st.columns([5.7, 5, 0.7])
@@ -280,11 +309,11 @@ def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list
         column1, column2, _ = st.columns([10.7, 0.7, 0.01])
         topic_now = ex.get("topic_checked", "")
         options = [NOT_CHECKED, UNDEFINED, *topics]
-        widget = f"topic|{key}|{unit_now}|{topic_now}"
+        widget = f"topic|{key}|{topic_now}"
         column1.selectbox("Topic (checked)", options, index=options.index(topic_now) if topic_now in options else 0,
                           key=widget, on_change=_on_topic, args=(json_path, sections, ex, widget, course))
-        _button(column2, "The LLM's topic is right", f"ok_topic|{key}", _on_accept,
-                (json_path, sections, ex, "topic", section_title), disabled=not ex.get("topic"))
+        _button(column2, "The LLM's topic is right (its unit is set too)", f"ok_topic|{key}", _on_accept,
+                (json_path, sections, ex, "topic", section_title, course), disabled=not ex.get("topic"))
 
 
 def _on_detail(json_path, sections, ex, field, widget, empty):
@@ -326,21 +355,48 @@ def show_review_details(ex: dict, key: str, json_path: Path, sections: list[dict
 
 
 def show_check(container, ex: dict, key: str, kind: str, label: str, json_path: Path, sections: list[dict]) -> None:
+    """The check menu. When a correction is saved, the menu shows "Error (…) · corrected ✓"; choosing an
+    error again (even the same one) reopens the edit boxes, with the saved correction in them."""
     now = ex.get(f"{kind}_check", "") or CHECKS[0]
-    widget = f"{kind}|{key}|{now}"
-    container.selectbox(label, CHECKS, index=CHECKS.index(now) if now in CHECKS else 0,
-                        key=widget, on_change=_on_check, args=(json_path, sections, ex, kind, widget))
+    options = list(CHECKS)
+    if now in ERRORS and ex.get(f"{kind}_fixed") and not _editing(ex, key, kind):
+        options.append(now + SAVED)
+        index = len(options) - 1
+    else:
+        index = CHECKS.index(now) if now in CHECKS else 0
+    widget = f"{kind}|{key}|{options[index]}"
+    container.selectbox(label, options, index=index, key=widget, on_change=_on_check,
+                        args=(json_path, sections, ex, kind, widget, key))
+
+
+def show_statement(statement: dict, ex: dict, json_path: Path) -> None:
+    """Context, question and choices (the corrected version, or the original one)."""
+    if statement["context"]:
+        st.info(as_markdown(statement["context"]))
+    if statement["text"].strip() or ex.get("images"):
+        show_with_images(statement["text"], ex.get("images", []), json_path.parent,
+                         elsewhere=" ".join(statement["choices"].values()))
+    else:
+        st.markdown("_(no text — probably an image in the PDF)_")
+    for letter, choice in sorted(statement["choices"].items()):      # (A), (B), (C), (D) in order
+        if IMAGE_MARKER.search(choice):
+            marked_images = [i for i in ex.get("images", []) if f"[[IMG:{Path(i).stem}]]" in choice]
+            show_with_images(f"**({letter})** {choice}", marked_images, json_path.parent)
+        else:
+            st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
 
 
 def show_statement_editor(ex: dict, key: str, json_path: Path, sections: list[dict]) -> None:
     """Edit boxes for the corrected statement (only when its check is an error)."""
-    fixed = ex.get("statement_fixed") or {}
+    # (checks set before the corrected version existed start from the extracted text too)
+    fixed = ex.get("statement_fixed") or {"context": ex.get("context", ""), "text": ex.get("text", ""),
+                                          "choices": dict(ex.get("choices", {}))}
     with st.form(f"fix_statement|{key}"):
         st.caption(f"✏️ Corrected statement — {ex['statement_check']}")
         context = st.text_area("Context (shared text; may be empty)", fixed.get("context", ""))
         text = st.text_area("Question", fixed.get("text", ""), height=150)
         choices = st.text_area("Choices — one per line: (A) ...", height=130,
-                               value="\n".join(f"({k}) {v}" for k, v in fixed.get("choices", {}).items()))
+                               value="\n".join(f"({k}) {v}" for k, v in sorted(fixed.get("choices", {}).items())))
         if st.form_submit_button("💾 Save"):
             parsed = {}
             for line in choices.splitlines():
@@ -351,20 +407,35 @@ def show_statement_editor(ex: dict, key: str, json_path: Path, sections: list[di
                     parsed[last] += " " + line.strip()
             ex["statement_fixed"] = {"context": context, "text": text, "choices": parsed}
             _save(json_path, sections)
-            st.success("Saved.")
+            st.session_state[f"editing|statement|{key}"] = False       # show the result, not the boxes
+            st.rerun()
 
 
 def show_answer_editor(ex: dict, key: str, json_path: Path, sections: list[dict]) -> None:
-    """Edit boxes for the corrected answer (only when its check is an error)."""
-    fixed = ex.get("answer_fixed") or {}
+    """Edit box for the corrected answer option (only when the answer check is an error)."""
+    fixed = ex.get("answer_fixed") or {"answer": ex.get("answer", "")}
     with st.form(f"fix_answer|{key}"):
-        st.caption(f"✏️ Corrected answer — {ex['answer_check']}")
+        st.caption(f"✏️ Corrected answer — {ex['answer_check']} (extracted: {ex.get('answer') or '—'})")
         answer = st.text_input("Correct option (e.g. B; empty for free response)", fixed.get("answer", ""))
-        explanation = st.text_area("Explanation", fixed.get("explanation", ""), height=200)
         if st.form_submit_button("💾 Save"):
-            ex["answer_fixed"] = {"answer": answer.strip().upper(), "explanation": explanation}
+            ex["answer_fixed"] = {**fixed, "answer": answer.strip().upper()}
             _save(json_path, sections)
-            st.success("Saved.")
+            st.session_state[f"editing|answer|{key}"] = False
+            st.rerun()
+
+
+def show_explanation_editor(ex: dict, key: str, json_path: Path, sections: list[dict]) -> None:
+    """Edit box for the corrected explanation (only when the explanation check is an error). The extracted
+    explanation is kept in "explanation"; the corrected one goes to "explanation_fixed"."""
+    fixed = ex.get("explanation_fixed") or {"explanation": ex.get("explanation", "")}
+    with st.form(f"fix_explanation|{key}"):
+        st.caption(f"✏️ Corrected explanation — {ex['explanation_check']}")
+        explanation = st.text_area("Explanation", fixed.get("explanation", ""), height=260)
+        if st.form_submit_button("💾 Save"):
+            ex["explanation_fixed"] = {"explanation": explanation}
+            _save(json_path, sections)
+            st.session_state[f"editing|explanation|{key}"] = False
+            st.rerun()
 
 
 # --- Sidebar: choose file, section and filters --------------------------------
@@ -497,7 +568,7 @@ with tab_exercises:
             if course is not None:
                 show_check_menus(ex, key, course, json_path, sections, section["title"])
                 show_check(st.columns([4, 7.4])[0], ex, key, "statement", "Problem statement", json_path, sections)
-                if ex.get("statement_check") in ERRORS:
+                if _editing(ex, key, "statement"):
                     show_statement_editor(ex, key, json_path, sections)
             else:
                 checked = [f"Unit: {ex['unit_checked']}" if ex.get("unit_checked") else "",
@@ -512,33 +583,35 @@ with tab_exercises:
             statement = {"context": ex.get("context", ""), "text": ex["text"], "choices": ex.get("choices", {}),
                          **(ex.get("statement_fixed") or {})}
             answer = {"answer": ex.get("answer", ""), "explanation": ex.get("explanation", ""),
-                      **(ex.get("answer_fixed") or {})}
-            if statement["context"]:
-                st.info(as_markdown(statement["context"]))
-            if statement["text"].strip() or ex.get("images"):
-                show_with_images(statement["text"], ex.get("images", []), json_path.parent,
-                                 elsewhere=" ".join(statement["choices"].values()))
-            else:
-                st.markdown("_(no text — probably an image in the PDF)_")
-            for letter, choice in statement["choices"].items():
-                if IMAGE_MARKER.search(choice):
-                    marked_images = [i for i in ex.get("images", []) if f"[[IMG:{Path(i).stem}]]" in choice]
-                    show_with_images(f"**({letter})** {choice}", marked_images, json_path.parent)
-                else:
-                    st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
+                      **(ex.get("answer_fixed") or {}), **(ex.get("explanation_fixed") or {})}
+            show_statement(statement, ex, json_path)
+            if course is not None and ex.get("statement_fixed") and \
+                    st.toggle("📄 Show the original statement (as extracted)", key=f"original|statement|{key}"):
+                with st.container(border=True):
+                    show_statement({"context": ex.get("context", ""), "text": ex["text"],
+                                    "choices": ex.get("choices", {})}, ex, json_path)
             if course is not None:
                 # Edit mode: the answer box is always there, with each check right above what it checks.
                 with st.expander("Show answer"):
                     show_check(st.columns([4, 7.4])[0], ex, key, "answer", "Answer", json_path, sections)
-                    if ex.get("answer_check") in ERRORS:
+                    if _editing(ex, key, "answer"):
                         show_answer_editor(ex, key, json_path, sections)
-                        answer = {**answer, **(ex.get("answer_fixed") or {})}
                     if answer["answer"]:
                         st.success(f"Answer: ({answer['answer']})")
+                    if ex.get("answer_fixed") and st.toggle("📄 Show the original answer",
+                                                            key=f"original|answer|{key}"):
+                        st.caption(f"Extracted answer: ({ex.get('answer') or '—'})")
                     show_check(st.columns([4, 7.4])[0], ex, key, "explanation", "Explanation", json_path, sections)
+                    if _editing(ex, key, "explanation"):
+                        show_explanation_editor(ex, key, json_path, sections)
                     if answer["explanation"]:
                         show_with_images(answer["explanation"], ex.get("explanation_images", []),
                                          json_path.parent, steps=True)
+                    if ex.get("explanation_fixed") and st.toggle("📄 Show the original explanation (as extracted)",
+                                                                 key=f"original|explanation|{key}"):
+                        with st.container(border=True):
+                            show_with_images(ex.get("explanation", ""), ex.get("explanation_images", []),
+                                             json_path.parent, steps=True)
                 show_review_details(ex, key, json_path, sections)
             elif answer["answer"] or answer["explanation"]:
                 with st.expander("Show answer"):
