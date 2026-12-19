@@ -1,6 +1,7 @@
 """Load the JSON files produced by the extractor (no Streamlit code here, so it is easy to test)."""
 
 import json
+import os
 from pathlib import Path
 
 # Subfolders that are not subjects (the extractor's automatic copy of every result).
@@ -20,6 +21,12 @@ def list_json_files(folder: Path) -> list[Path]:
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".json")
 
 
+def _skipped_folder(name: str, root: Path, parent: Path) -> bool:
+    if name.startswith(".") or name.endswith("_images"):
+        return True                                  # caches and image folders
+    return name in SKIP_FOLDERS and root.name not in SKIP_FOLDERS
+
+
 def find_books(root: Path) -> dict[str, list[Path]]:
     """All .json files in `root` and its subfolders, grouped by subject.
 
@@ -31,14 +38,16 @@ def find_books(root: Path) -> dict[str, list[Path]]:
     if not root.is_dir():
         return {}
     books: dict[str, list[Path]] = {}
-    for path in sorted(root.rglob("*")):
-        if not (path.is_file() and path.suffix.lower() == ".json"):
-            continue
-        relative_folder = path.parent.relative_to(root)
-        if any(part in SKIP_FOLDERS or part.startswith(".") for part in relative_folder.parts):
-            continue
-        subject = relative_folder.as_posix() if relative_folder.parts else MAIN_FOLDER
-        books.setdefault(subject, []).append(path)
+    # os.walk, skipping the folders that never hold books (image folders, caches, raw_exercises) before
+    # entering them: they hold thousands of files, and listing them on every page refresh made the
+    # viewer hang on a slow (synced) disk.
+    for folder, subfolders, files in os.walk(root):
+        relative_folder = Path(folder).relative_to(root)
+        subfolders[:] = sorted(name for name in subfolders if not _skipped_folder(name, root, relative_folder))
+        for name in sorted(files):
+            if name.lower().endswith(".json"):
+                subject = relative_folder.as_posix() if relative_folder.parts else MAIN_FOLDER
+                books.setdefault(subject, []).append(Path(folder) / name)
     return dict(sorted(books.items(), key=lambda kv: (kv[0] == MAIN_FOLDER, kv[0].lower())))
 
 

@@ -22,6 +22,9 @@ exercise-extractor/
 │   │   ├── __main__.py     # command-line entry point
 │   │   ├── models.py       # Exercise and Section data classes
 │   │   ├── pdf_reader.py   # table of contents, page text, scan detection
+│   │   ├── formats.py      # book formats: reading rules per page layout
+│   │   ├── digital_reader.py # "TPR-digital" pages (question cards) → text
+│   │   ├── pdf_math.py     # formulas of digital PDFs: glyph positions → LaTeX
 │   │   ├── parser.py       # text → exercises
 │   │   ├── answers.py      # solutions → answers attached to exercises
 │   │   ├── ocr.py          # optional OCR step for scanned PDFs (Tesseract)
@@ -134,8 +137,31 @@ Every extraction is also copied to `exercises/raw_exercises/`, whatever output f
 | `--categorize` | Add the AP unit and topic of each exercise (see below) |
 | `--model NAME` | Ollama model for `--categorize` (default: `qwen3:8b`) |
 | `--examples N` | `--categorize`: checked exercises shown to the model as examples for each exercise (default: 8; 0 = none) |
+| `--format NAME` | Force a book format (see below; default: `auto`) |
 
 Options can be combined, e.g. `--skip-existing --ocr`.
+
+### Book formats (`--format`)
+
+Publishers, and sometimes editions of the same book, lay out their exercises differently. Each layout is a **book format** in `src/extractor/formats.py`, with its own reading rules (how MinerU reads the pages, which table-of-contents titles are not exercises, and later how questions and options look). A fix for one layout stays in its format and cannot break the books of another one.
+
+Which format a book uses (the log shows it: `📐 Format: standard (default)`):
+1. `--format NAME`, if given;
+2. the **"Format"** column of the `book_names` sheet in `raw_data/AP_Reference_Database.xlsx` (empty = automatic);
+3. recognized automatically from the first exercise pages, for formats that have a recognition rule;
+4. otherwise `standard`.
+
+| Format | Books |
+|---|---|
+| `standard` | Numbered questions ("12.") with lettered options ("(A)"): Princeton Review up to 2023 and the other books processed so far |
+| `TPR-digital` | Digital-exam layout: each question is a card (number in a black box, "Mark for Review", options in boxes with circled letters Ⓐ–Ⓓ), often two columns: Princeton Review 2025+ (recognized automatically) |
+
+**`TPR-digital`** (digital PDFs only), each tool where it works best:
+- **Question pages** (the cards): read from the PDF's own text by `src/extractor/digital_reader.py` — "12. question" + "(A) option" lines, two-column pages left column first, graphs kept as images (an option's graph stays with its option), page headers, footers and "Mark for Review" dropped. Formulas that can be rebuilt with confidence from where each glyph is drawn become LaTeX (`pdf_math.py`: fractions, powers, limits under "lim", integral limits); any other formula (a root sign, an unknown symbol, a brace...) is cut out as a small image and read by **MinerU's math OCR**, which turns it into LaTeX. The results are cached in `<book folder>/.mineru_cache/<book>.formulas.json`, so after one run where MinerU is installed (e.g. RunPod), later runs anywhere reuse them; without MinerU and without cache, those formulas stay images.
+- **Answer pages** (ordinary text full of formulas): read by **MinerU** (from its page cache when there is one; `--mineru-tier` sets the quality).
+- "Grading Rubrics" sections are skipped. `--pdf-mineru` / `--pdf-mineru-all` are not needed for these books.
+
+To support a new layout: add a format in `formats.py` and write its name in the "Format" column of the books that use it.
 
 ### OCR (`--ocr`)
 
