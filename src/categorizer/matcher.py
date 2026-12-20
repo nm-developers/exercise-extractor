@@ -1,8 +1,9 @@
 """Decide the unit and topic of an exercise by asking a local Ollama model.
 
-The model gets the course's official topic list and the exercise, and answers with a topic number
-("2.1"). An answer that is not one of the official topics is ignored (unit and topic stay empty).
-Answers are cached, so each exercise is only asked once per model.
+The model gets the course's official topic list, solved examples checked by hand (see examples.py)
+and the exercise, and answers with a topic number ("2.1"). An answer that is not one of the official
+topics is ignored (unit and topic stay empty). Answers are cached, so each exercise is only asked
+once per model and set of examples.
 """
 
 import hashlib
@@ -32,9 +33,12 @@ class Matcher:
         self._client = client
         self._system = _system_prompt(course)
 
-    def categorize(self, exercise, use_cache: bool = True) -> tuple[str, str]:
-        """(unit, topic) of the exercise, or ("", "") if the model's answer is not a valid topic."""
+    def categorize(self, exercise, use_cache: bool = True, examples: str = "") -> tuple[str, str]:
+        """(unit, topic) of the exercise, or ("", "") if the model's answer is not a valid topic.
+        `examples`: solved examples to show before the exercise (ExampleFinder.prompt)."""
         question = _exercise_prompt(exercise)
+        if examples:
+            question = f"{examples}\n\nNow this exercise:\n{question}"
         key = hashlib.sha1(f"{self.model}|{self.course.course_id}|{question}".encode("utf-8")).hexdigest()
         if use_cache and key in self.cache:
             number = self.cache[key]
@@ -56,7 +60,8 @@ class Matcher:
                 model=self.model,
                 messages=[{"role": "system", "content": self._system}, {"role": "user", "content": question}],
                 think=False,                                   # answer directly, no long reasoning
-                options={"temperature": 0, "num_ctx": 8192},   # same answer every time; room for the topic list
+                # Same answer every time; room for the topic list, the examples and the exercise.
+                options={"temperature": 0, "num_ctx": _context_size(self._system, question)},
             )
         except Exception as error:
             raise CategorizerError(_explain(error, self.model)) from error
@@ -73,6 +78,13 @@ class Matcher:
             raise CategorizerError('The "ollama" package is not installed. Run: pip install -e ".[categorizer]"') from error
         self._client = ollama.Client()
         return self._client
+
+
+def _context_size(*texts: str) -> int:
+    """Tokens the model must read: 8192, or more when there are many examples (about 3 characters
+    per token, plus room for the answer), rounded up to a multiple of 4096."""
+    needed = sum(len(t) for t in texts) // 3 + 512
+    return max(8192, -(-needed // 4096) * 4096)
 
 
 def _system_prompt(course: Course) -> str:

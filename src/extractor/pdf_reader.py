@@ -27,17 +27,19 @@ NOT_EXERCISE_TITLES = re.compile(r"\bhow to\b|\bscor(e|ing)\b|strateg|\bguide\b|
 GENERIC_ANSWER_TITLES = re.compile(r"^(answer key|answers?|explanations?|solutions?)$", re.IGNORECASE)
 
 
-def find_exercise_sections(pdf_path: Path) -> list[Section]:
+def find_exercise_sections(pdf_path: Path, skip_titles: re.Pattern | None = None) -> list[Section]:
     """Sections that contain exercises (e.g. "Chapter 3 Review Questions", "Limits Drill 1").
 
     If a matching bookmark contains another matching bookmark (e.g. "Part II: Practice Test 1"
     around "Practice Test 1"), only the inner one is kept, so exercises are not counted twice.
+    skip_titles: more titles that are not exercises (from the book's format, see formats.py).
     """
     sections = _find_sections(
         pdf_path,
         keep=lambda title: bool(EXERCISE_SECTION_TITLES.search(title))
         and not ANSWER_SECTION_TITLES.search(title)
-        and not NOT_EXERCISE_TITLES.search(title),
+        and not NOT_EXERCISE_TITLES.search(title)
+        and not (skip_titles and skip_titles.search(title)),
     )
     return [
         s for s in sections

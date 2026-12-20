@@ -1,4 +1,4 @@
-"""Optional reader for scanned PDFs (--mineru): read the exercise pages with MinerU.
+"""Optional reader for PDFs (--pdf-mineru: scanned PDFs; --pdf-mineru-all: all PDFs): read the exercise pages with MinerU.
 
 MinerU (https://github.com/opendatalab/MinerU) runs locally and turns page images into Markdown,
 with formulas as LaTeX ($...$) and figures as embedded images. Only the pages of the exercise and
@@ -36,6 +36,10 @@ IMAGE_DPI = 200            # MinerU crops figures from pages rendered at 200 dpi
 EMBEDDED_IMAGE = re.compile(r"!\[[^\]]*\]\(data:image/[\w+]+;base64,([A-Za-z0-9+/=\s]+)\)")
 OTHER_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")                  # a link to an image file: not kept
 DISPLAY_MATH = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+# MinerU's "image analysis" adds its own description of a figure after it (a guessed table of a graph,
+# the words it read in a drawing) in a <details> block. It is not in the book (and often wrong): removed.
+IMAGE_ANALYSIS = re.compile(r"<details>.*?</details>", re.DOTALL | re.IGNORECASE)
+TEXT_GROUP = re.compile(r"(\\text\s*\{[^{}]*\})")             # \text{At } in a formula: spaces kept
 HTML_TABLE = re.compile(r"<table.*?</table>", re.DOTALL | re.IGNORECASE)
 HEADING = re.compile(r"^#{1,6}\s+")
 INLINE_MATH = re.compile(r"(\$[^$]+\$)")
@@ -46,11 +50,12 @@ OPTION = re.compile(r"(?:^|\s)\(([A-E])\)\s")                       # "(A) " ins
 class MineruBook:
     """The MinerU Markdown of a book's pages, read once and cached."""
 
-    def __init__(self, pdf_path: Path, tier: str = DEFAULT_TIER):
+    def __init__(self, pdf_path: Path, tier: str = DEFAULT_TIER, parse_mode: str = "ocr"):
         if tier not in TIERS:
             raise ValueError(f"Unknown MinerU tier '{tier}'. Choose one of: {', '.join(TIERS)}")
         self.pdf_path = pdf_path
         self.tier = tier
+        self.parse_mode = parse_mode           # set by the book's format (formats.py)
         self.cache_file = pdf_path.parent / CACHE_FOLDER / f"{pdf_path.stem}.json"
         self.pages: dict[int, str] = {}
         self.tiers: dict[int, str] = {}        # tier each page was read at
@@ -103,9 +108,11 @@ class MineruBook:
                 from mineru.parser import MinerUParser
             except ImportError:
                 raise RuntimeError('MinerU is not installed. Run: pip install -e ".[mineru]"') from None
-            # parse_mode="ocr": always read the page images (a scanned book's own text layer is often poor).
+            # parse_mode (from the book format): "ocr" reads the page images (a scanned book's own text layer
+            # is often poor); "txt" takes the words from the PDF's text layer.
             # Local only: the remote service (which would upload the book) is never used.
-            self._parser = MinerUParser(tier=self.tier, parse_mode="ocr")
+            # image_analysis=False: no made-up descriptions of figures (see IMAGE_ANALYSIS).
+            self._parser = MinerUParser(tier=self.tier, parse_mode=self.parse_mode, image_analysis=False)
         page_range = ",".join(f"{a}-{b}" if a != b else f"{a}" for a, b in _runs(numbers))
         result = self._parser.parse(self.pdf_path, page_range=page_range)
         return _markdown_by_page(result, numbers)
@@ -118,6 +125,81 @@ class MineruBook:
         temp = self.cache_file.with_suffix(".tmp")
         temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         temp.replace(self.cache_file)
+
+
+FORMULA_CACHE_VERSION = 2  # 2: one formula per MinerU call
+FORMULA_SCALE = 2.5        # formula images are enlarged on their page (MinerU reads small text badly)
+
+
+def formulas_to_latex(crops: dict[str, bytes], cache_file: Path, tier: str = DEFAULT_TIER) -> dict[str, str]:
+    """Math OCR with MinerU for formula images: {image id: text with $...$}. Each image becomes a small
+    one-page PDF that MinerU reads on its own, and the results are cached by image content in
+    `cache_file`, so later runs (even without MinerU, e.g. on a laptop) reuse them. An image MinerU reads
+    as a figure, or as nothing, is left out (it stays an image)."""
+    import hashlib
+    import tempfile
+    cache: dict[str, str] = {}
+    if cache_file.is_file():
+        saved = json.loads(cache_file.read_text(encoding="utf-8"))
+        if saved.get("version") == FORMULA_CACHE_VERSION:   # older caches (formulas read together) are not trusted
+            cache = saved.get("formulas", {})
+    key = {image_id: hashlib.sha1(png).hexdigest() for image_id, png in crops.items()}
+    todo = [image_id for image_id in crops if key[image_id] not in cache]
+    if todo:
+        try:
+            from mineru.parser import MinerUParser
+        except ImportError:
+            print(f"   ⚠ {len(todo)} formulas kept as images: MinerU is not installed here "
+                  "(run once where it is, e.g. RunPod; the results are cached)")
+            todo = []
+    if todo:
+        print(f"   🧮 MinerU ({tier}): reading {len(todo)} formulas...")
+        began = time.time()
+        parser = MinerUParser(tier=tier, parse_mode="ocr", image_analysis=False)
+        # One small PDF per formula, read on its own: read together, MinerU may join or drop pages
+        # (a formula's text then lands on another one's page).
+        with tempfile.TemporaryDirectory() as folder:
+            for k, image_id in enumerate(todo, 1):
+                pdf_path = Path(folder) / f"formula{k}.pdf"
+                pix = pymupdf.Pixmap(crops[image_id])
+                width = pix.width * 72 / IMAGE_DPI * FORMULA_SCALE
+                height = pix.height * 72 / IMAGE_DPI * FORMULA_SCALE
+                with pymupdf.open() as doc:
+                    page = doc.new_page(width=width + 40, height=height + 40)
+                    page.insert_image(pymupdf.Rect(20, 20, 20 + width, 20 + height), stream=crops[image_id])
+                    doc.save(pdf_path)
+                try:
+                    cache[key[image_id]] = parser.parse(pdf_path).markdown()
+                except Exception as error:                   # one bad formula: it stays an image
+                    print(f"      formula {image_id}: {error}")
+                    cache[key[image_id]] = ""
+                if k % 25 == 0 or k == len(todo):
+                    print(f"      {k}/{len(todo)} formulas")
+                    _save_formulas(cache_file, cache)              # a stopped run loses little
+        print(f"      {time.time() - began:.0f} s")
+    out = {}
+    for image_id in crops:
+        text = _formula_text(cache.get(key[image_id], ""))
+        if text:
+            out[image_id] = text
+    return out
+
+
+def _save_formulas(cache_file: Path, cache: dict[str, str]) -> None:
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    data = {"version": FORMULA_CACHE_VERSION, "formulas": cache}
+    cache_file.write_text(json.dumps(data, ensure_ascii=False, indent=0), encoding="utf-8")
+
+
+def _formula_text(markdown: str) -> str | None:
+    """MinerU's Markdown of one formula image -> one line with $...$, or None (empty, or read as a figure)."""
+    markdown = IMAGE_ANALYSIS.sub("", markdown or "")
+    if not markdown.strip() or EMBEDDED_IMAGE.search(markdown) or OTHER_IMAGE.search(markdown) or "<table" in markdown:
+        return None
+    text = DISPLAY_MATH.sub(lambda m: f"${_normalize(m.group(1).strip())}$", markdown)
+    text = INLINE_MATH.sub(lambda m: f"${_normalize(m.group(0)[1:-1].strip())}$", text)
+    text = HEADING.sub("", " ".join(line.strip() for line in text.splitlines() if line.strip()))
+    return _unescape(" ".join(text.split())) or None
 
 
 def _runs(numbers: list[int]) -> list[tuple[int, int]]:
@@ -165,10 +247,11 @@ def markdown_to_text(markdown: str, page_number: int, images: dict[str, bytes], 
         images[image_id] = png
         return "\n\n" + IMAGE_MARKER.format(image_id + (":inline" if small else "")) + "\n\n"
 
-    text = EMBEDDED_IMAGE.sub(image, markdown)
+    text = IMAGE_ANALYSIS.sub("", markdown)          # (also in pages cached before image_analysis=False)
+    text = EMBEDDED_IMAGE.sub(image, text)
     text = OTHER_IMAGE.sub("", text)
     text = HTML_TABLE.sub(lambda m: "\n\n" + _html_table(m.group(0)) + "\n\n", text)
-    text = DISPLAY_MATH.sub(lambda m: "\n\n$\\displaystyle " + normalize_latex(m.group(1)) + "$\n\n", text)
+    text = DISPLAY_MATH.sub(lambda m: "\n\n$\\displaystyle " + _normalize(m.group(1)) + "$\n\n", text)
 
     lines: list[str] = []
     for raw in text.split("\n"):
@@ -188,6 +271,13 @@ def markdown_to_text(markdown: str, page_number: int, images: dict[str, bytes], 
     while lines and lines[-1] == PARAGRAPH_MARKER:
         lines.pop()
     return "\n".join(lines) + "\n"
+
+
+def _normalize(latex: str) -> str:
+    """normalize_latex (drops MinerU's spaces between tokens), but the words inside \\text{...} keep their
+    spaces: "\\text{At } x = 0" stays readable ("At x = 0", not "Atx=0")."""
+    parts = TEXT_GROUP.split(latex)
+    return "".join(p if i % 2 else normalize_latex(p) for i, p in enumerate(parts))
 
 
 def _png(data: str) -> tuple[bytes | None, bool]:

@@ -1,0 +1,127 @@
+###############################################################################
+# exercise-extractor on RunPod: MinerU "advanced" + categorizer
+# Pod: RTX 4090 (24 GB), PyTorch template. Paste commands in the Jupyter terminal.
+###############################################################################
+
+
+# =============================================================================
+# 0. ON YOUR LAPTOP (PowerShell): pack the project
+# =============================================================================
+
+# Go to the project folder
+cd C:\Users\msi-f\Repositories\exercise-extractor
+
+# Pack code + raw_data + exercises into one zip (exercises = your hand checks,
+# needed for the categorizer examples and so they are not lost)
+Compress-Archive -Path src, pyproject.toml, README.md, raw_data, exercises -DestinationPath $HOME\Desktop\project.zip -Force
+
+# (If raw_data is too big: put only the book you need + AP_Reference_Database.xlsx
+#  in a raw_data folder and zip that one instead.)
+
+
+# =============================================================================
+# 1. ON RUNPOD: upload and unpack
+# =============================================================================
+
+# Upload project.zip to /workspace with JupyterLab (drag and drop into the file panel),
+# then open a terminal: File > New > Terminal
+
+# Go to the workspace and unpack the project into its own folder
+cd /workspace
+mkdir -p exercise-extractor
+unzip -o project.zip -d exercise-extractor
+cd exercise-extractor
+
+# Check: you should see src, raw_data, exercises, pyproject.toml
+ls
+
+
+# =============================================================================
+# 2. INSTALL PYTHON PACKAGES (once per pod)
+# =============================================================================
+
+# Install uv (fast pip) and create a Python 3.12 environment
+pip install uv
+uv venv --python 3.12
+source .venv/bin/activate
+
+# The project + MinerU + categorizer packages
+uv pip install -e ".[mineru,categorizer]"
+
+# MinerU's GPU engine (vLLM), needed for the "advanced" tier
+uv pip install "mineru[full]"
+
+# Avoid the FlashInfer/ninja error ("EngineCore failed to start")
+export VLLM_USE_FLASHINFER_SAMPLER=0
+
+
+# =============================================================================
+# 3. EXTRACT WITH MINERU "ADVANCED" (most powerful tier, GPU)
+# =============================================================================
+
+# Check the GPU is visible (should show the RTX 4090)
+nvidia-smi
+
+# One book (scanned PDF), best quality; log saved to run.log
+python -m extractor "raw_data/AP Calculus AB/NI - 2022 - The Princeton Review - AP Calculus AB Prep.pdf" -o "exercises/AP Calculus AB" --pdf-mineru --mineru-tier advanced 2>&1 | tee run.log
+
+# (All PDFs of a folder, also digital ones, instead of one book:)
+# python -m extractor "raw_data/AP Calculus AB" -o "exercises/AP Calculus AB" --pdf-mineru-all --mineru-tier advanced 2>&1 | tee run.log
+
+# NOTE: no --categorize here on purpose. MinerU (vLLM) keeps the GPU memory while
+# the extractor runs, so Ollama would fall back to the CPU (very slow, as last time).
+# The categorizer runs in its own step below.
+
+
+# =============================================================================
+# 4. INSTALL OLLAMA AND THE MODEL (once per pod)
+# =============================================================================
+
+# Install Ollama
+curl -fsSL https://ollama.com/install.sh | sh
+
+# Start the Ollama server in the background (log in ollama.log)
+nohup ollama serve > ollama.log 2>&1 &
+
+# Download ONE of the models (pick one):
+ollama pull qwen3:8b      # 5 GB  - current default, fastest
+ollama pull qwen3:14b     # 9 GB  - stronger, ~2x slower
+ollama pull qwen3:32b     # 20 GB - strongest that fits a 24 GB GPU, ~4x slower
+
+
+# =============================================================================
+# 5. CATEGORIZE (unit + topic) WITH THE CHOSEN MODEL
+# =============================================================================
+
+# Accuracy first (changes nothing): compare with your hand checks
+python -m categorizer "exercises/AP Calculus AB" --evaluate --model qwen3:14b --examples=8
+
+# Categorize the extracted book(s) (use the same model you pulled)
+python -m categorizer "exercises/AP Calculus AB" --model qwen3:14b --examples=8 2>&1 | tee -a run.log
+
+# Check Ollama is using the GPU (run in a 2nd terminal while it works):
+# the PROCESSOR column must say "100% GPU"
+ollama ps
+
+
+# =============================================================================
+# 6. DOWNLOAD THE RESULTS
+# =============================================================================
+
+# Pack the results + MinerU cache (the cache lets you re-extract later on your
+# laptop without running MinerU again)
+cd /workspace/exercise-extractor
+zip -r /workspace/results.zip exercises raw_data/*/.mineru_cache run.log
+
+# Download /workspace/results.zip with JupyterLab (right click > Download),
+# then unzip it on the laptop into C:\Users\msi-f\Repositories\exercise-extractor
+
+
+# =============================================================================
+# 7. STOP PAYING
+# =============================================================================
+
+# Check nothing is still running (no python / ollama lines = done)
+ps aux | grep -E "python|ollama" | grep -v grep
+
+# Then, in the RunPod website: Pods > your pod > Stop (and Terminate to delete it)

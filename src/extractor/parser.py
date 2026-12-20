@@ -37,6 +37,21 @@ IMAGE_MARKER = re.compile(r"^\[\[IMG:([\w.-]+)(:inline)?\]\]$")   # ":inline" = 
 # Headings in answer sections after which the numbering starts again at 1.
 RESTART_HEADING = re.compile(r"^(answer key|explanations)$", re.IGNORECASE)
 
+# Answer pages: "ANSWERS AND EXPLANATIONS TO SECTION II" starts the answers of that part (read as "Section II").
+ANSWER_PART_HEADING = re.compile(r"^answers?\b.*\bsection\s+(i{1,3}|iv|v|[il|]{1,3})\s*[:.]?$", re.IGNORECASE)
+
+# Answer pages: an answer that starts with its option letter ("19. D The derivative..."): with it, one
+# missing number is skipped (OCR lost "18."), instead of reading nothing more.
+# "Section II Free-Response", "Section I Multiple-Choice": a part heading without a colon (Barron's answers).
+NAMED_PART_HEADING = re.compile(r"^section\s+(i{1,3}|iv|v)\s+(?:free|multiple)[\s-]*(?:response|choice)s?\s*$",
+                                re.IGNORECASE)
+
+# The exam an answer belongs to, before its number: "AB/BC 1.(a)", "AB 2.", "BC 5." (Barron's).
+EXAM_PREFIX = re.compile(r"^(?:AB\s*/\s*BC|AB|BC)\s+(?=\d{1,2}[.,])")
+
+ANSWER_WITH_LETTER = re.compile(r"^\(?[A-E]\)?(?:[\s.:]|$)")
+LETTERED = tuple(f"({c})" for c in "ABCDE")       # "(A)Use the..." (no space: Barron's)
+
 # Shared text for several questions: "Questions 5 and 6 refer to the following material."
 SHARED_CONTEXT = re.compile(r"^questions?\s+(\d+)\s*(?:and|-|–|through|to)\s*(\d+)\s+refer", re.IGNORECASE)
 
@@ -70,6 +85,9 @@ class _State:
         self.subpart: str | None = None        # "SECTION I, Part B" label for the next exercises
         self.subpart_index: list[str | None] = []  # sub-part label of each finished exercise
         self.pending_heading: tuple[str, str] | None = None  # same part heading again, during an exercise
+        self.answer_gaps = False               # answers that skip numbers (see parse_section)
+        self.prefixed = False                  # the current line started with "AB", "BC" or "AB/BC"
+        self.shared_context: re.Pattern | None = None   # the book format's own shared-context start
 
     @property
     def part_id(self) -> int:
@@ -92,17 +110,34 @@ class _State:
         return previous[-1] + 1 if previous else 1
 
 
-def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False) -> list[Exercise]:
+def parse_section(pages: list[tuple[int, str]], images_to_current: bool = False,
+                  answer_gaps: bool = False, shared_context: re.Pattern | None = None) -> list[Exercise]:
     """Split the pages of one exercise section into Exercise objects.
 
-    images_to_current=True (used for answers): an image always belongs to the item it appears in.
+    images_to_current=True (used for answers): an image always belongs to the item it appears in;
+    "Answers and Explanations to Section II" starts part II; and if one answer number is missing
+    ("17. B ...", then "19. D ..."), the next one is still read.
+    answer_gaps=True (answers of some formats, e.g. Barron's): answers may skip any number of
+    questions ("1.(A)...", then "6.(B)...": the others are given elsewhere), and a number may follow
+    the exam's name ("AB/BC 1.(a)...", "BC 5.").
+    shared_context: another way a book starts a text shared by several questions (from the book's
+    format), besides "Questions 5 and 6 refer to...": e.g. Barron's "Questions 9 and 10. Use the...".
     """
     s = _State()
     s.images_to_current = images_to_current
+    s.answer_gaps = answer_gaps
+    s.shared_context = shared_context
 
     for page_number, text in pages:
         for raw_line in text.splitlines():
             line = raw_line.strip()
+            if images_to_current and (m := ANSWER_PART_HEADING.match(line)):
+                line = f"Section {m.group(1)}"     # (before NOISE, which drops "Answers and explanations...")
+            s.prefixed = False
+            if answer_gaps and (m := EXAM_PREFIX.match(line)):
+                line, s.prefixed = line[m.end():], True
+            if answer_gaps and (m := NAMED_PART_HEADING.match(line)):
+                line = f"Section {m.group(1)}"          # "Section II Free-Response" (no colon)
             if line and not NOISE.match(line):
                 _handle_line(s, line, page_number)
 
@@ -145,6 +180,8 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
                 s.current.choices[s.current_choice] += f" {marker}"
             else:
                 s.current.text += f"\n{marker}"
+        elif s.images_to_current and s.current is None:
+            pass        # explanations: an image before the first answer (answer key, chapter opener) is dropped
         else:
             s.pending_images.append(m.group(1))
         return
@@ -155,6 +192,8 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
         if SUBPART_LABEL.search(line) and s.parts and s.parts[-1][0] == numeral:
             # "SECTION I, Part B" right after Section I: same section, numbering continues;
             # the next exercises get this label. Its instructions follow: skip them.
+            if s.current is None and s.expected_number() == 1:
+                s.pending_images = []          # no exercise yet: images before it belong to the instructions
             s.finish_current()
             s.collecting_context = False
             s.subpart = line
@@ -178,7 +217,7 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
         return
 
     # 2. Start of a shared-context block ("Questions 5 and 6 refer to...").
-    if m := SHARED_CONTEXT.match(line):
+    if (m := SHARED_CONTEXT.match(line)) or (s.shared_context and (m := s.shared_context.match(line))):
         s.finish_current()
         s.context_range = (int(m.group(1)), int(m.group(2)))
         s.context_lines = [line]
@@ -199,7 +238,11 @@ def _handle_line(s: _State, line: str, page_number: int) -> None:
             s.sub_counter = number
             s.current.text += f"\n{ROMAN[number - 1] if number <= len(ROMAN) else number}. {rest}"
             return
-        if number == s.expected_number():
+        missing_one = (s.images_to_current and number == s.expected_number() + 1 and s.current is not None
+                       and bool(ANSWER_WITH_LETTER.match(rest)))
+        skipped = (s.answer_gaps and number > s.expected_number()
+                   and (s.prefixed or bool(ANSWER_WITH_LETTER.match(rest)) or rest.startswith(LETTERED)))
+        if number == s.expected_number() or missing_one or skipped:
             s.finish_current()
             s.collecting_context = False
             context = ""
