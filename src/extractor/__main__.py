@@ -24,6 +24,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from extractor import answers, digital_reader, exporter, formats, formulas, ocr, parser, pdf_reader
+from extractor.models import Section
 
 # File types the extractor can read (PyMuPDF opens both).
 SUPPORTED_EXTENSIONS = {".pdf", ".epub"}
@@ -41,7 +42,9 @@ def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False, u
     with ExitStack() as stack:
         if use_formulas and book_path.suffix.lower() == ".epub":
             print(f"\n📘 {book_path.name}\n   🧮 Converting formula images to text (OCR can take a while the first time)...")
-            temp_epub, stats = stack.enter_context(formulas.epub_with_formulas(book_path))
+            # The format is needed already here (how to read the alt texts); _process chooses it the same way.
+            spoken = formats.choose_format(ocr.result_name(book_path), book_format)[0].spoken_formulas
+            temp_epub, stats = stack.enter_context(formulas.epub_with_formulas(book_path, spoken_alt=spoken))
             print(f"   {stats.summary()}")
             return _process(book_path, out_dirs, use_ocr, source=temp_epub, announce=False,
                             categorize_model=categorize_model, example_count=example_count, book_format=book_format)
@@ -145,16 +148,32 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
 
     for section in sections:
         pages = read(section)
-        section.exercises = parser.parse_section(pdf_reader.from_title(pages, section.title))
+        if book_format.answers_after_section:
+            pages = _with_page_before_answers(section, answer_sections, pages, read)
+        section.exercises = parser.parse_section(pdf_reader.from_title(pages, section.title),
+                                                 shared_context=book_format.shared_context)
         print(f"   {section.title:<40} pages {section.start_page:>3}–{section.end_page:<3} → {len(section.exercises)} exercises")
 
     # Answers: read every solutions section and attach the answers to the exercises.
     all_answers: answers.Answers = {}
+    matched = 0
     for section in answer_sections:
         pages = pdf_reader.from_title(read(section, "a"), section.title)
+        if book_format.answers_after_section:
+            # Untitled "Answer Explanations": the answers of the exercise section that ends right before it.
+            paired = _section_before(sections, section)
+            if paired:
+                found = answers.parse_answers(pages, paired.title, book_format.answer_letter_without_space,
+                                              book_format.answers_skip_numbers)
+                matched += answers.attach_answers([paired], found)
+                continue
         for key, items in answers.parse_answers(pages, section.title).items():
             all_answers.setdefault(key, {}).update(items)
-    matched = answers.attach_answers(sections, all_answers)
+    matched += answers.attach_answers(sections, all_answers)
+    if book_format.same_question_answers:
+        matched += answers.copy_same_question_answers(sections)
+    if book_format.drop_review_notes:
+        answers.drop_review_notes(sections)
     if formula_ids:
         _formulas_from_images(sections, images, formula_ids, book_path, mineru_tier)
 
@@ -195,6 +214,32 @@ def _formulas_from_images(sections, images: dict[str, bytes], formula_ids: set[s
     for image_id in found:
         images.pop(image_id, None)
     print(f"   🧮 Formulas: {len(found)} of {len(crops)} formula images turned into LaTeX by MinerU")
+
+
+def _with_page_before_answers(section, answer_sections, pages, read):
+    """An answer section can start in the middle of a page: that page's first part (before the "Answer
+    Explanations" heading) still belongs to the exercise section that ends just before it."""
+    following = next((a for a in answer_sections if a.start_page == section.end_page + 1), None)
+    if not following:
+        return pages
+    shared = Section(title=section.title, start_page=following.start_page, end_page=following.start_page)
+    extra = read(shared)
+    if not extra:
+        return pages
+    number, text = extra[0]
+    lines = text.splitlines()
+    cut = next((i for i, line in enumerate(lines)
+                if line.strip().rstrip("*").strip().lower() == following.title.lower()), None)
+    if not cut:                                    # heading at the top of the page (or not found): nothing to add
+        return pages
+    return pages + [(number, "\n".join(lines[:cut]))]
+
+
+def _section_before(sections, answer_section):
+    """The exercise section that ends on the page before the answer section starts (or on its page)."""
+    before = [s for s in sections if s.start_page < answer_section.start_page
+              and answer_section.start_page - 1 <= s.end_page <= answer_section.start_page]
+    return max(before, key=lambda s: s.start_page) if before else None
 
 
 def _sample_text(source: Path, sections) -> str:

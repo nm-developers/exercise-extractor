@@ -25,6 +25,7 @@ exercise-extractor/
 │   │   ├── formats.py      # book formats: reading rules per page layout
 │   │   ├── digital_reader.py # "TPR-digital" pages (question cards) → text
 │   │   ├── pdf_math.py     # formulas of digital PDFs: glyph positions → LaTeX
+│   │   ├── spoken_math.py  # "barrons" EPUBs: spoken formula descriptions (alt text) → LaTeX
 │   │   ├── parser.py       # text → exercises
 │   │   ├── answers.py      # solutions → answers attached to exercises
 │   │   ├── ocr.py          # optional OCR step for scanned PDFs (Tesseract)
@@ -148,13 +149,22 @@ Publishers, and sometimes editions of the same book, lay out their exercises dif
 Which format a book uses (the log shows it: `📐 Format: standard (default)`):
 1. `--format NAME`, if given;
 2. the **"Format"** column of the `book_names` sheet in `raw_data/AP_Reference_Database.xlsx` (empty = automatic);
-3. recognized automatically from the first exercise pages, for formats that have a recognition rule;
-4. otherwise `standard`.
+3. recognized automatically from the book's file name, for formats that have a name rule ("Barron's" → `barrons`);
+4. recognized automatically from the first exercise pages, for formats that have a recognition rule;
+5. otherwise `standard`.
 
 | Format | Books |
 |---|---|
 | `standard` | Numbered questions ("12.") with lettered options ("(A)"): Princeton Review up to 2023 and the other books processed so far |
 | `TPR-digital` | Digital-exam layout: each question is a card (number in a black box, "Mark for Review", options in boxes with circled letters Ⓐ–Ⓓ), often two columns: Princeton Review 2025+ (recognized automatically) |
+| `barrons` | Barron's EPUBs (recognized from the file name) |
+
+**`barrons`** (EPUBs):
+- **Formulas** (`--epub-formulas`): from 2026 on, each formula image's alt text reads the formula aloud ("start fraction numerator 3 x squared minus 4 over denominator ... end fraction"). `spoken_math.py` turns it into LaTeX with fixed rules (about 80% of them); a description it can't translate with confidence, and an alt text like "Images" (2024, 2025), is not used: the image is read by Pix2Text-MFR (file names first), as for other EPUBs. A formula on its own line (not marked inline) is converted too, when its alt text translates completely (a description in lines, "Line 1: ... Line 2: equals ...", becomes an aligned equation if every line is an equation); figures (alt "Images") always stay images. A root or exponent without its closing words ("cube root of 2 x plus 5") is not guessed: the image goes to OCR.
+- **Answers**: each test's "Answer Explanations" (untitled) belongs to the test just before it in the table of contents; answers are written "1.(A)Use...", may skip numbers and may start with the exam's name ("AB/BC 1.", "BC 5."); "Section II Free-Response" (no colon) starts part II. A question without an answer gets the one of the identical question (same text and options) of another test — the BC tests send to the AB answers ("Some questions on Diagnostic Tests AB and BC are identical").
+- An "Answer Explanations" heading in the middle of a page: the questions above it on that page stay in the test.
+- The "(Review Chapter 6)" notes at the end of the explanations are removed, with their brackets.
+- "Questions 9 and 10. Use the following table..." starts a text shared by those questions: each of them gets it (the viewer's blue box), with its table or graph — like "Questions 5 and 6 refer to..." in other books.
 
 **`TPR-digital`** (digital PDFs only), each tool where it works best:
 - **Question pages** (the cards): read from the PDF's own text by `src/extractor/digital_reader.py` — "12. question" + "(A) option" lines, two-column pages left column first, graphs kept as images (an option's graph stays with its option), page headers, footers and "Mark for Review" dropped. Formulas that can be rebuilt with confidence from where each glyph is drawn become LaTeX (`pdf_math.py`: fractions, powers, limits under "lim", integral limits); any other formula (a root sign, an unknown symbol, a brace...) is cut out as a small image and read by **MinerU's math OCR**, which turns it into LaTeX. The results are cached in `<book folder>/.mineru_cache/<book>.formulas.json`, so after one run where MinerU is installed (e.g. RunPod), later runs anywhere reuse them; without MinerU and without cache, those formulas stay images.

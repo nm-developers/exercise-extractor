@@ -7,8 +7,9 @@ BookFormat; a fix for one layout lives in its own format and cannot break books 
 Which format a book uses, in this order:
 1. --format NAME on the command line;
 2. the "Format" column of the "book_names" sheet in raw_data/AP_Reference_Database.xlsx (by book name);
-3. automatic: each format with a `detect` rule scores a few pages of the book; the best score wins;
-4. otherwise "standard" (the rules used for every book so far).
+3. automatic: a format whose `name_pattern` matches the book's file name (e.g. "Barron's");
+4. automatic: each format with a `detect` rule scores a few pages of the book; the best score wins;
+5. otherwise "standard" (the rules used for every book so far).
 
 To support a new layout: add a BookFormat to FORMATS (and, if it can be recognized, its `detect` rule),
 then write its name in the "Format" column of the books that use it.
@@ -33,6 +34,17 @@ class BookFormat:
     mineru_parse_mode: str = "ocr"            # how MinerU reads a page: "ocr" (the page image) or "txt"
     skip_section_titles: re.Pattern | None = None   # table-of-contents titles that are not exercises
     detect: Callable[[str], float] | None = None    # sample text -> score (0: not this format)
+    name_pattern: re.Pattern | None = None          # book file names that use this format
+    spoken_formulas: bool = False             # EPUB formula images: alt text = formula read aloud (--epub-formulas)
+    answers_after_section: bool = False       # untitled "Answer Explanations" sections: the answers of the
+                                              # exercise section just before them in the table of contents
+    answer_letter_without_space: bool = False # answers written "1.(A)Use the..." (no space after the letter)
+    answers_skip_numbers: bool = False        # answers may skip questions and follow the exam's name ("BC 5.")
+    same_question_answers: bool = False       # a question without an answer gets the answer of the identical
+                                              # question in another section ("identical to the AB test")
+    drop_review_notes: bool = False           # remove "(Review Chapter 6)" notes from the explanations
+    shared_context: re.Pattern | None = None  # how a text shared by several questions starts (besides
+                                              # "Questions 5 and 6 refer to..."); groups: first, last question
 
 
 STANDARD = BookFormat(
@@ -50,7 +62,22 @@ TPR_DIGITAL = BookFormat(
     detect=lambda text: float(text.count("Mark for Review")) if text.count("Mark for Review") >= 3 else 0.0,
 )
 
-FORMATS: dict[str, BookFormat] = {f.name: f for f in [STANDARD, TPR_DIGITAL]}
+BARRONS = BookFormat(
+    name="barrons",
+    description='Barron\'s (EPUB): formula images whose alt text reads the formula aloud ("start fraction '
+                'numerator..."; 2026+), answers under "Answer Explanations" right after each test, '
+                'written "1.(A)Use..." (the "(Review Chapter N)" notes are removed)',
+    name_pattern=re.compile(r"\bbarron", re.IGNORECASE),
+    spoken_formulas=True,
+    answers_after_section=True,
+    answer_letter_without_space=True,
+    answers_skip_numbers=True,
+    same_question_answers=True,
+    drop_review_notes=True,
+    shared_context=re.compile(r"^questions?\s+(\d+)\s*(?:and|-|–|through|to)\s*(\d+)\s*[.:]\s+\S", re.IGNORECASE),
+)
+
+FORMATS: dict[str, BookFormat] = {f.name: f for f in [STANDARD, TPR_DIGITAL, BARRONS]}
 
 
 @lru_cache(maxsize=4)
@@ -97,6 +124,9 @@ def choose_format(book_name: str, chosen: str | None = None, sample_text: str = 
         if in_workbook in FORMATS:
             return FORMATS[in_workbook], f"{Path(reference).name}"
         print(f"   ⚠ Unknown format \"{in_workbook}\" in {Path(reference).name} (known: {', '.join(FORMATS)})")
+    by_name = next((f for f in FORMATS.values() if f.name_pattern and f.name_pattern.search(book_name)), None)
+    if by_name:
+        return by_name, "recognized from the book's name"
     detected = _detected(sample_text) if sample_text else None
     if detected:
         return detected, "detected automatically"

@@ -2,7 +2,10 @@
 
 Many EPUBs store small formulas (fractions, exponents...) as images, so their text is missing.
 For each inline formula image, the replacement text comes from, in order:
-  1. the image's alt text, if it has one;
+  1. the image's alt text, if it has one (books whose format has spoken_formulas, e.g. Barron's 2026+:
+     the alt text is the formula read aloud, "start fraction numerator ...", translated to LaTeX by
+     spoken_math.py; an alt text that can't be translated, or one like "Images", is not used; for these
+     books a formula on its own line, not marked inline, is converted too when its alt text translates);
   2. its file name, if it describes the formula (e.g. "..._40by3_r1.jpg" -> "40/3");
   3. math OCR with Pix2Text-MFR (image -> LaTeX, e.g. "$\\frac{40}{3}$").
 Images that are not inline formulas (figures, graphs) are left alone.
@@ -25,6 +28,8 @@ import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+from extractor import spoken_math
 
 CACHE_FOLDER = ".formula_cache"
 CACHE_SUFFIX = ".pix2text.json"      # one cache per OCR model: results of another model don't mix
@@ -81,6 +86,7 @@ BLANK_RUN = re.compile(r"(?:\s*(?:\\quad|\\qquad|\\;)){6,}")   # 6+ spaces in a 
 class FormulaStats:
     images: int = 0          # inline formula images found
     from_alt: int = 0
+    from_spoken: int = 0     # of from_alt: spoken descriptions translated to LaTeX
     from_name: int = 0
     from_ocr: int = 0
     cached: int = 0          # of the above, how many came from the cache
@@ -88,14 +94,16 @@ class FormulaStats:
     rejected: int = 0        # OCR result looked wrong: left as image
 
     def summary(self) -> str:
-        return (f"{self.images} formula images: {self.from_alt} from alt text, {self.from_name} from file names, "
+        spoken = f" ({self.from_spoken} spoken descriptions turned into LaTeX)" if self.from_spoken else ""
+        return (f"{self.images} formula images: {self.from_alt} from alt text{spoken}, {self.from_name} from file names, "
                 f"{self.from_ocr} by OCR ({self.cached} cached), "
                 f"{self.failed} left as image ({self.rejected} of them because the OCR result looked wrong)")
 
 
 @contextmanager
-def epub_with_formulas(epub_path: Path, use_ocr: bool = True):
-    """Yield (temporary EPUB path, stats). The temporary file is deleted afterwards."""
+def epub_with_formulas(epub_path: Path, use_ocr: bool = True, spoken_alt: bool = False):
+    """Yield (temporary EPUB path, stats). The temporary file is deleted afterwards.
+    spoken_alt: the alt texts are spoken formulas (see the module's docstring; from the book's format)."""
     cache_file = epub_path.parent / CACHE_FOLDER / f"{epub_path.stem}{CACHE_SUFFIX}"
     cache = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
     stats = FormulaStats()
@@ -110,7 +118,7 @@ def epub_with_formulas(epub_path: Path, use_ocr: bool = True):
                     text = data.decode("utf-8", errors="ignore")
                     folder = info.filename.rsplit("/", 1)[0] if "/" in info.filename else ""
                     text = _replace_scripts(text)
-                    text = _replace_images(text, folder, source, cache, stats, ocr)
+                    text = _replace_images(text, folder, source, cache, stats, ocr, spoken_alt)
                     data = text.encode("utf-8")
                 # Write with a NEW ZipInfo: writestr() modifies the ZipInfo it gets, and reusing the
                 # source's would corrupt later reads from the source (e.g. images for OCR).
@@ -125,12 +133,14 @@ def epub_with_formulas(epub_path: Path, use_ocr: bool = True):
         yield temp_epub, stats
 
 
-def _replace_images(page: str, folder: str, epub: zipfile.ZipFile, cache: dict, stats: FormulaStats, ocr) -> str:
+def _replace_images(page: str, folder: str, epub: zipfile.ZipFile, cache: dict, stats: FormulaStats, ocr,
+                    spoken_alt: bool = False) -> str:
     out, last_end, previous = [], 0, None   # previous = (src, end) of the last replaced image
     for match in IMG_TAG.finditer(page):
         attrs = dict(ATTR.findall(match.group(0)))
         src = attrs.get("src", "")
-        if not src or not _looks_inline(page, match.start(), attrs):
+        if not src or not (_looks_inline(page, match.start(), attrs)
+                           or (spoken_alt and _display_formula(attrs))):
             continue
         out.append(page[last_end:match.start()])
         last_end = match.end()
@@ -142,7 +152,7 @@ def _replace_images(page: str, folder: str, epub: zipfile.ZipFile, cache: dict, 
         previous = (src, match.end())
 
         stats.images += 1
-        text = _formula_text(src, attrs, folder, epub, cache, stats, ocr)
+        text = _formula_text(src, attrs, folder, epub, cache, stats, ocr, spoken_alt)
         if text is None:
             stats.failed += 1
             out.append(match.group(0))             # keep the image
@@ -244,8 +254,15 @@ def _script_latex(text: str) -> str:
     return re.sub(r"\s+", "\\,", text.strip())
 
 
-def _formula_text(src, attrs, folder, epub, cache, stats, ocr) -> str | None:
-    alt = attrs.get("alt", "").strip()
+def _formula_text(src, attrs, folder, epub, cache, stats, ocr, spoken_alt: bool = False) -> str | None:
+    alt = html.unescape(attrs.get("alt", "")).strip() if spoken_alt else attrs.get("alt", "").strip()
+    if alt and spoken_alt:
+        latex = spoken_math.to_latex(alt) if spoken_math.is_spoken(alt) else None
+        if latex:
+            stats.from_alt += 1
+            stats.from_spoken += 1
+            return f"${latex}$"
+        alt = ""                       # can't be translated with confidence ("Images"...): file name / OCR
     if alt:
         stats.from_alt += 1
         return alt
@@ -331,6 +348,16 @@ def _looks_inline(page: str, pos: int, attrs: dict) -> bool:
     if INLINE_CLASS_HINT.search(css) or (height.isdigit() and int(height) <= 60):
         return True
     return _inside_tag(page, pos, "sup") or _inside_tag(page, pos, "sub") or _inside_tag(page, pos, "td")
+
+
+def _display_formula(attrs: dict) -> bool:
+    """A formula on its own line (not marked inline) whose alt text is a spoken formula that translates
+    completely ("spoken_alt" books). Figures (alt "Images", "The graph of...") never translate."""
+    css = attrs.get("class", "")
+    if FIGURE_CLASS_HINT.search(css):       # (a width class, "w-25", is fine: figures have the alt "Images")
+        return False
+    alt = html.unescape(attrs.get("alt", "")).strip()
+    return bool(alt) and spoken_math.is_spoken(alt) and spoken_math.to_latex(alt) is not None
 
 
 def _inside_tag(page: str, pos: int, tag: str) -> bool:

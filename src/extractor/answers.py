@@ -21,6 +21,8 @@ PART_NUMERAL = re.compile(r"section\s+(i{1,3}|iv|v|[il|]{1,3})(?![a-z])", re.IGN
 # The correct option of a multiple-choice answer at the start of the first line:
 # "B", "B Because...", "B. Because...", "(B) Because..."
 ANSWER_LETTER = re.compile(r"^\(?([A-E])\)?[.:]?(?:\s+(.*))?$", re.DOTALL)
+# Some books (Barron's: BookFormat.answer_letter_without_space) write "(A)Use the..." with no space.
+ANSWER_LETTER_NO_SPACE = re.compile(r"^\(([A-E])\)\s*(.*)$", re.DOTALL)
 
 # Words that turn an exercise title into its answer section's title:
 # "Limits Drill 1"  <->  "2. Limits Drill 1 Answers and Explanations"
@@ -51,14 +53,17 @@ def part_numeral(part: str) -> str:
     return m.group(1).lower().replace("l", "i").replace("|", "i") if m else ""
 
 
-def parse_answers(pages: list[tuple[int, str]], title: str) -> Answers:
-    """Read one answer section. It may contain several chapters (split by CHAPTER headings)."""
+def parse_answers(pages: list[tuple[int, str]], title: str, letter_without_space: bool = False,
+                  gaps: bool = False) -> Answers:
+    """Read one answer section. It may contain several chapters (split by CHAPTER headings).
+    letter_without_space: also accept "(A)Use the..."; gaps: answers may skip numbers and follow the
+    exam's name ("AB/BC 1.") — both from the book's format."""
     answers: Answers = {}
     for key, chunk in _split_by_chapter(pages, default=group_key(title)):
         if key is None:
             continue
-        for item in parse_section(chunk, images_to_current=True):
-            letter, explanation = _split_letter(item.text)
+        for item in parse_section(chunk, images_to_current=True, answer_gaps=gaps):
+            letter, explanation = _split_letter(item.text, letter_without_space)
             # Explanation lines that started with "(A)", "(B)"... were read as choices: put them back.
             for opt, text in item.choices.items():
                 explanation += f"\n({opt}) {text}"
@@ -92,6 +97,46 @@ def attach_answers(sections: list[Section], answers: Answers) -> int:
                 ex.answer, ex.explanation, ex.explanation_images = letter, explanation, list(images)
                 matched += 1
     return matched
+
+
+# "(Review Chapter 6)", "(Review Chapters 3 and 4)", "(Review Chapters 2, 3, and 5)" (Barron's explanations).
+REVIEW_NOTE = re.compile(r"[ \t]*\(\s*Review\s+Chapters?\s+\d+(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)\d+)*\s*\)")
+
+
+def drop_review_notes(sections: list[Section]) -> None:
+    """Remove the "(Review Chapter N)" notes from the explanations, with their brackets."""
+    for section in sections:
+        for ex in section.exercises:
+            if ex.explanation:
+                ex.explanation = REVIEW_NOTE.sub("", ex.explanation).strip()
+
+
+# "See the solution for AB/BC 1.": the explanation is in another test (Barron's BC tests).
+SEE_OTHER_SOLUTION = re.compile(r"^see the solution for\b.{0,20}$", re.IGNORECASE)
+
+
+def copy_same_question_answers(sections: list[Section]) -> int:
+    """Questions without an answer get the answer of the identical question (same text and options) in
+    another section — e.g. Barron's BC tests: "The explanations for questions not given below can be
+    found in the answer explanation section for the Calculus AB Diagnostic Test". Returns how many."""
+    def key(ex):
+        squash = lambda t: re.sub(r"\s+", "", t or "").lower()
+        return (squash(ex.text), tuple(sorted((k, squash(v)) for k, v in ex.choices.items())))
+    unanswered = lambda ex: not (ex.answer or ex.explanation) or bool(SEE_OTHER_SOLUTION.match(ex.explanation))
+    answered = {}
+    for section in sections:
+        for ex in section.exercises:
+            if not unanswered(ex) and len(key(ex)[0]) >= 20:
+                answered.setdefault(key(ex), ex)
+    copied = 0
+    for section in sections:
+        for ex in section.exercises:
+            source = answered.get(key(ex)) if unanswered(ex) else None
+            if source is not None and source is not ex:
+                ex.answer, ex.explanation = source.answer, source.explanation
+                ex.explanation_images = list(source.explanation_images)
+                copied += 1
+    return copied
 
 
 MATH_SPAN = re.compile(r"\$[^$\n]+\$")
@@ -142,10 +187,12 @@ def _split_by_chapter(pages: list[tuple[int, str]], default: GroupKey | None):
     return [(key, chunk) for key, chunk in chunks if chunk]
 
 
-def _split_letter(text: str) -> tuple[str, str]:
+def _split_letter(text: str, without_space: bool = False) -> tuple[str, str]:
     """"B\nBecause the average..." -> ("B", "Because the average...")."""
     first, _, rest = text.partition("\n")
     m = ANSWER_LETTER.match(first.strip())
+    if not m and without_space:
+        m = ANSWER_LETTER_NO_SPACE.match(first.strip())
     if m:
         explanation = "\n".join(filter(None, [m.group(2), rest]))   # keep the paragraph break
         return m.group(1), explanation
