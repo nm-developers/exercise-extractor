@@ -20,12 +20,15 @@ def exercise_class_of(section_title: str) -> str:
 class Exercise:
     number: int
     text: str                                          # the question itself
+    stem: str = ""                                     # free response split into items: the shared introduction
+    item_texts: dict = field(default_factory=dict)     # ... and each item's text: {"a": "A. Use a right...", ...}
     choices: dict[str, str] = field(default_factory=dict)  # {"A": "...", "B": "..."} for multiple choice
     context: str = ""                                  # shared text, e.g. "Questions 5 and 6 refer to..."
     part: str = ""                                     # e.g. "Section I: Multiple Choice"
     page: int = 0                                      # page where the exercise starts
     answer: str = ""                                   # correct option ("B") for multiple choice
     explanation: str = ""                              # solution / explanation text
+    item_explanations: dict = field(default_factory=dict)  # free response: each item's explanation {"a": ...}
     images: list[str] = field(default_factory=list)    # figure files, relative to the .json (e.g. "Book_images/p27_1.png")
     explanation_images: list[str] = field(default_factory=list)  # images inside the explanation (same format)
     unit: str = ""                                     # AP course unit, e.g. "Unit 1: Limits and Continuity" (categorizer)
@@ -34,6 +37,8 @@ class Exercise:
                                                        # {"a": {"unit": ..., "topic": ...}, ...} (see items.py)
     unit_checked: str = ""                             # unit chosen by hand in the viewer (--edit); never set by the code
     topic_checked: str = ""                            # topic chosen by hand in the viewer (--edit); never set by the code
+    question_type: str = ""                            # "MCQ" (multiple choice: has options) or "FRQ" (free response)
+    question_type_checked: str = ""                    # question type chosen by hand in the viewer (--edit)
     exercise_class: str = ""                           # PRACTICE_TEST_CLASS or TOPIC_CLASS (from the section title)
     exercise_class_checked: str = ""                   # class chosen by hand in the viewer (--edit)
     # Checks made by hand in the viewer (--edit): "", "OK", "Error (extraction)" or "Error (source)".
@@ -52,6 +57,14 @@ class Exercise:
     review_notes: str = ""                             # free notes (e.g. the source page)
     items_checked: dict = field(default_factory=dict)  # free response: {"a": {"topic_checked": ..., "unit_checked": ...}}
     exercise_id: str = ""                              # "<book>-<section>-<code>", e.g. "TPR22-01-IA05" (see ids.py)
+
+
+MCQ, FRQ = "MCQ", "FRQ"
+
+
+def question_type_of(exercise: "Exercise") -> str:
+    """"MCQ" for a multiple-choice question (it has options), "FRQ" (free response) otherwise."""
+    return MCQ if exercise.choices else FRQ
 
 
 @dataclass

@@ -38,6 +38,7 @@ MATH_FONTS = re.compile(r"^(Times-|TimesLT-|Euclid|Symbol|MathematicalPi|TimesNe
 ITALIC_TEXT = re.compile(r"Italic", re.IGNORECASE)
 OPERATOR_ONLY = re.compile(r"^(?:[()\[\]=+\-–−<>≤≥,.:;0-9′'|]+|lim|sin|cos|tan|sec|csc|cot|ln|log|arcsin|arccos|arctan|dx|dy|dt)$")
 IMAGE_DPI = 200
+SYMBOL_CODES = re.compile(r"SymbolMT|MathematicalPi")   # fonts whose letters and digits stand for symbols
 FIGURE_MIN = 40                # points: a drawing cluster smaller than this is not a figure
 
 
@@ -76,6 +77,7 @@ class _Item:
     y1: float
     kind: str = "text"
     size: float = 10
+    crop: object = None        # a formula image: the page area in its picture, when wider than x0..y1
 
     @property
     def cy(self) -> float:
@@ -90,15 +92,17 @@ class _Line:
 
 
 def read_pages(pdf_path: Path, start_page: int, end_page: int, images: dict[str, bytes],
-               id_prefix: str = "p", formulas: set[str] | None = None) -> list[tuple[int, str]]:
+               id_prefix: str = "p", formulas: set[str] | None = None,
+               formula_characters: dict[str, str] | None = None) -> list[tuple[int, str]]:
     """[(page_number, text), ...] for an inclusive, 1-based page range (same shape as pdf_reader).
-    formulas: gets the ids of the formula images (formulas not rebuilt with confidence), for math OCR."""
+    formulas: gets the ids of the formula images (formulas not rebuilt with confidence), for math OCR.
+    formula_characters: gets the printed characters inside each of them ({id: characters}), to check that OCR."""
     with pymupdf.open(pdf_path) as doc:
-        return [(n, page_text(doc[n - 1], n, images, id_prefix, formulas)) for n in range(start_page, end_page + 1)]
+        return [(n, page_text(doc[n - 1], n, images, id_prefix, formulas, formula_characters)) for n in range(start_page, end_page + 1)]
 
 
 def page_text(page, page_number: int, images: dict[str, bytes], id_prefix: str = "p",
-              formulas: set[str] | None = None) -> str:
+              formulas: set[str] | None = None, formula_characters: dict[str, str] | None = None) -> str:
     tokens = _tokens(page)
     bars, figures, option_boxes, others = _drawings(page, tokens)
     _mark_fraction_parts(tokens, bars)
@@ -112,6 +116,11 @@ def page_text(page, page_number: int, images: dict[str, bytes], id_prefix: str =
         images[image_id] = pix.tobytes("png")
         if inline and formulas is not None:
             formulas.add(image_id)
+        if inline and formula_characters is not None:
+            # (not from the symbol fonts: there "1" is a plus sign, "3" an arrow or a multiplication sign...)
+            formula_characters[image_id] = " ".join(t.text for t in tokens if t.kind in ("text", "math")
+                                                    and rect.contains(pymupdf.Point(t.cx, t.cy))
+                                                    and not SYMBOL_CODES.match(t.font))
         return IMAGE_MARKER.format(image_id + (":inline" if inline else ""))
 
     items: list[_Item] = []
@@ -121,21 +130,35 @@ def page_text(page, page_number: int, images: dict[str, bytes], id_prefix: str =
                 t.figure = True
         items.append(_Item(new_image(rect, False), rect.x0, rect.y0, rect.x1, rect.y1, "figure"))
     live = [t for t in tokens if not t.figure]
-    for zone, zone_bars in _math_zones(live, bars):
+    zones = _math_zones(live, bars)
+    areas = [pymupdf.Rect(min(t.x0 for t in z) - 1, min([t.y0 for t in z] + [b.y - 1 for b in zb]) - 1,
+                          max(t.x1 for t in z) + 1, max([t.y1 for t in z] + [b.y + 1 for b in zb]) + 1)
+             for z, zb in zones]
+    for zone, zone_bars in zones:
         glyphs = [t.glyph() for t in zone]
         x0, y0 = min(t.x0 for t in zone), min([t.y0 for t in zone] + [b.y - 1 for b in zone_bars])
         x1, y1 = max(t.x1 for t in zone), max([t.y1 for t in zone] + [b.y + 1 for b in zone_bars])
         # A line or shape drawn inside the formula that is not a fraction bar (a root sign drawn as a path,
         # a tall bracket...) would be lost in the rebuilt LaTeX: then the formula goes to math OCR.
         area = pymupdf.Rect(x0 - 1, y0 - 1, x1 + 1, y1 + 1)
-        drawn = any(area.intersects(r) for r in others)
-        latex = None if drawn else to_latex(glyphs, zone_bars)
         size = max(t.size for t in zone)
+        drawn = [r for r in others if area.intersects(r)]
+        latex = None if drawn else to_latex(glyphs, zone_bars)
         if latex is not None:
             items.append(_Item(f"${latex}$", x0, y0, x1, y1, "math", size))
         else:
-            rect = pymupdf.Rect(x0 - 1, y0 - 1, x1 + 1, y1 + 1)
-            items.append(_Item(new_image(rect, True), x0, y0, x1, y1, "image", size))
+            # The image for math OCR includes the small drawings of the formula that stick out of its glyphs
+            # (an integral sign drawn as a path, left of its limits; a root sign...), else they are cut off.
+            # Not a drawing shared with another formula (a brace around two lines): it would bring part of
+            # the other formula into the image. (Sharing it with an integral's limits is fine.)
+            rect = pymupdf.Rect(area)
+            for r in drawn:
+                sticks_out = max(area.x0 - r.x0, r.x1 - area.x1, area.y0 - r.y0, r.y1 - area.y1) > 1.5
+                shared = any(other != area and other.intersects(r) and other.width > 2 * size for other in areas)
+                if sticks_out and not shared and r.width <= 3 * size and r.height <= 3 * size:
+                    rect |= r
+            items.append(_Item(new_image(rect, True), x0, y0, x1, y1, "image", size,
+                               crop=rect if rect != area else None))
         for t in zone:
             t.figure = True
     for t in live:
@@ -272,7 +295,8 @@ def _drawings(page, tokens: list[_Token]) -> tuple[list[Bar], list, list, list]:
         if r.height < 1.6 or (r.width < 3 and r.height < 3):
             continue                                     # long rules, dots
         # Boxes around a card number / an option letter / the "Mark for Review" bar are decoration.
-        inside = [t for t in keep_out if r.x0 - 1 <= t.cx <= r.x1 + 1 and r.y0 - 1 <= t.cy <= r.y1 + 1]
+        # (The whole number inside: an integral sign drawn as a path only touches its limits.)
+        inside = [t for t in keep_out if r.x0 - 1 <= t.x0 and t.x1 <= r.x1 + 1 and r.y0 - 1 <= t.y0 and t.y1 <= r.y1 + 1]
         if inside:
             if len(inside) == 1 and inside[0].kind == "letter" and r.width > 60:
                 boxes.append(pymupdf.Rect(r))           # an option's box: its content is that option
@@ -294,10 +318,13 @@ def _drawings(page, tokens: list[_Token]) -> tuple[list[Bar], list, list, list]:
     for c in clusters:
         if c.width < FIGURE_MIN or c.height < FIGURE_MIN:
             continue
-        # Labels around a graph (axis numbers, "x", "y") belong to the figure.
+        # Labels around a graph (axis numbers, "x", "y") belong to the figure; the short words of a
+        # sentence just above or below it ("the", "is") don't.
+        top, bottom = c.y0, c.y1
         for t in tokens:
             if t.kind in ("math", "text") and len(t.text) <= 4 and c.x0 - 14 <= t.cx <= c.x1 + 14 \
-                    and c.y0 - 12 <= t.cy <= c.y1 + 12:
+                    and c.y0 - 12 <= t.cy <= c.y1 + 12 \
+                    and (top <= t.cy <= bottom or not _in_sentence(t, tokens)):
                 c |= pymupdf.Rect(t.x0, t.y0, t.x1, t.y1)
         figures.append(pymupdf.Rect(c.x0 - 2, c.y0 - 2, c.x1 + 2, c.y1 + 2))
     # Bars inside a figure are part of its drawing.
@@ -309,6 +336,13 @@ def _drawings(page, tokens: list[_Token]) -> tuple[list[Bar], list, list, list]:
             unique.append(b)
     others = [s for s in shapes if not any(f.intersects(s) for f in figures)]
     return bars, figures, unique, others
+
+
+def _in_sentence(token: _Token, tokens: list[_Token]) -> bool:
+    """Is it on a line of prose (three or more words of 4+ letters)?"""
+    words = [t for t in tokens if t.kind == "text" and abs(t.cy - token.cy) < 4
+             and len(t.text) >= 4 and t.text.strip(".,:;()").isalpha()]
+    return len(words) >= 3
 
 
 def _visible_drawings(page):
@@ -329,6 +363,11 @@ def _visible_drawings(page):
                 if r.height < 0.5:                       # a line: clip only its length
                     r = pymupdf.Rect(max(r.x0, clip.x0), r.y0, min(r.x1, clip.x1), r.y1)
                     if r.x1 <= r.x0 or not (clip.y0 - 0.5 <= r.y0 <= clip.y1 + 0.5):
+                        r = None
+                        break
+                elif r.width < 0.5:                      # a vertical line (a graph's y-axis): clip only its height
+                    r = pymupdf.Rect(r.x0, max(r.y0, clip.y0), r.x1, min(r.y1, clip.y1))
+                    if r.y1 <= r.y0 or not (clip.x0 - 0.5 <= r.x0 <= clip.x1 + 0.5):
                         r = None
                         break
                 else:
@@ -403,12 +442,17 @@ def _whole_formulas(items: list[_Item], boxes: list, new_image, images: dict, fo
             if formulas is not None:
                 formulas.discard(image_id.group(1))
 
-    def replace(group, rect):
+    def replace(group, rect, grow=True):
         for item in group:
             if item.kind == "image":
                 drop(item)
+        crop = pymupdf.Rect(rect)
+        for item in group:
+            if grow and item.crop is not None:           # (keeps an integral or root sign drawn beside it)
+                crop |= item.crop
         return [i for i in items if i not in group] + [
-            _Item(new_image(rect, True), rect.x0, rect.y0, rect.x1, rect.y1, "image", max(i.size for i in group))]
+            _Item(new_image(crop, True), rect.x0, rect.y0, rect.x1, rect.y1, "image", max(i.size for i in group),
+                  crop=crop if crop != rect else None)]
 
     # 1. Options with a formula to read: the whole option (without its letter).
     for box in boxes:
@@ -419,7 +463,7 @@ def _whole_formulas(items: list[_Item], boxes: list, new_image, images: dict, fo
         content = [i for i in inside if i is not letter]
         left = ((letter.x0 + letter.x1) / 2 + 10) if letter else box.x0 + 4         # past the letter's circle
         rect = pymupdf.Rect(left, box.y0 + 2, box.x1 - 4, box.y1 - 2)    # inside the box's border
-        items = replace(content, rect)
+        items = replace(content, rect, grow=False)      # (the box already holds the whole option)
     # 2. Elsewhere: formula images on the same line, close together, with what is between them.
     while True:
         formula = [i for i in items if i.kind == "image"]

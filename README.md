@@ -24,6 +24,7 @@ exercise-extractor/
 │   │   ├── pdf_reader.py   # table of contents, page text, scan detection
 │   │   ├── formats.py      # book formats: reading rules per page layout
 │   │   ├── digital_reader.py # "TPR-digital" pages (question cards) → text
+│   │   ├── card_statements.py # "TPR-digital": the questions' wording as MinerU reads it, checked
 │   │   ├── pdf_math.py     # formulas of digital PDFs: glyph positions → LaTeX
 │   │   ├── spoken_math.py  # "barrons" EPUBs: spoken formula descriptions (alt text) → LaTeX
 │   │   ├── parser.py       # text → exercises
@@ -36,6 +37,8 @@ exercise-extractor/
 │   │   ├── __main__.py     # `python -m categorizer <folder>`: categorize existing results
 │   │   ├── core.py         # categorize one book
 │   │   ├── matcher.py      # asks the Ollama model for the topic of an exercise
+│   │   ├── figures.py      # figure descriptions (<image>.txt) used in the prompts
+│   │   ├── describe.py     # `python -m categorizer.describe <folder>`: write them (vision model)
 │   │   └── reference.py    # reads raw_data/AP_Reference_Database.xlsx (courses, units, topics)
 │   └── viewer/             # browse the results
 │       ├── __main__.py     # `python -m viewer` launches the app
@@ -118,6 +121,11 @@ python -m extractor raw_data -o results       # custom output folder (created if
 
 python -m viewer                              # open the viewer in the browser (run it from the project folder: it reads exercises/)
 python -m viewer --edit                       # same, plus checks by hand: unit, topic, class, statement, answer
+# each exercise shows its type, MCQ (multiple choice) or FRQ (free response), and the left panel filters by it.
+# Free-response items "(a) (b)..." or, in Section II, "A. B. C. ..." get a unit and topic each (menus right
+# below each item). In the JSON, such a question also has "stem" (the shared introduction), "item_texts" and
+# "item_explanations" ({"a": ..., "b": ...}, the same keys as "items" and "items_checked").
+# exercises are shown 10 per page (◀ Previous / Next ▶): a whole Practice Test at once is too heavy for the browser
 ```
 
 Folder names with spaces need quotes, e.g. `python -m extractor "raw_data/raw_source/AP Physics 1" -o "exercises/AP Physics 1"`.
@@ -130,6 +138,7 @@ Every extraction is also copied to `exercises/raw_exercises/`, whatever output f
 |---|---|
 | `-o FOLDER`, `--output FOLDER` | Output folder (default: `exercises`) |
 | `--skip-existing` | Skip books that already have a `.json` in the output folder — useful to re-run only books that failed |
+| `--refresh` | Replace a book's existing results with this run's extraction (hand checks from the viewer are kept). **Without it, existing results are kept as they are**: only what they lack is added — new fields (e.g. `question_type`), empty fields filled (e.g. an answer found now), new exercises. Existing values (including the extracted text) are never changed, and existing images are not replaced |
 | `--pdf-mineru` | Scanned PDFs only: read the exercise pages with MinerU (see below) |
 | `--pdf-mineru-all` | All PDFs (scanned and digital): read the exercise pages with MinerU |
 | `--mineru-tier LEVEL` | MinerU quality: `flash`, `basic`, `standard` (default) or `advanced` (needs a GPU) |
@@ -168,6 +177,7 @@ Which format a book uses (the log shows it: `📐 Format: standard (default)`):
 
 **`TPR-digital`** (digital PDFs only), each tool where it works best:
 - **Question pages** (the cards): read from the PDF's own text by `src/extractor/digital_reader.py` — "12. question" + "(A) option" lines, two-column pages left column first, graphs kept as images (an option's graph stays with its option), page headers, footers and "Mark for Review" dropped. Formulas that can be rebuilt with confidence from where each glyph is drawn become LaTeX (`pdf_math.py`: fractions, powers, limits under "lim", integral limits); any other formula (a root sign, an unknown symbol, a brace...) is cut out as a small image and read by **MinerU's math OCR**, which turns it into LaTeX. The results are cached in `<book folder>/.mineru_cache/<book>.formulas.json`, so after one run where MinerU is installed (e.g. RunPod), later runs anywhere reuse them; without MinerU and without cache, those formulas stay images.
+- **Wording of the questions** (`card_statements.py`): MinerU also reads the question pages, and its text (better exponents, integrals and tables) replaces the one above, **only when both agree**: same digits, same letters, same number of figures. The statement and the options are checked apart. Question numbers, option letters and figures always come from the PDF. The run lists the questions that kept the PDF's text, all or in part: those are worth a look in the viewer.
 - **Answer pages** (ordinary text full of formulas): read by **MinerU** (from its page cache when there is one; `--mineru-tier` sets the quality).
 - "Grading Rubrics" sections are skipped. `--pdf-mineru` / `--pdf-mineru-all` are not needed for these books.
 
@@ -230,6 +240,13 @@ Adds two fields to each exercise: `"unit"` (e.g. `"Unit 1: Limits and Continuity
   ```
   `--evaluate` changes nothing: it asks the model about every exercise checked by hand — **without** showing it its own answer as an example — and prints how often it matches your check, e.g. `🧪 44 checked exercises: unit 29/44 (66%), topic 23/44 (52%)`. Use it to compare models (`--model`) or numbers of examples (`--examples`).
   The `.json` and `.txt` files are rewritten with the new fields.
+- **Figure descriptions:** the text model can't see images, so each image is sent as `[figure]` — or as `[figure: <description>]` when a text file with the same name exists next to it (`book_images/p33_5.png` → `book_images/p33_5.txt`). The JSON is not changed. To write the missing descriptions with a local vision model:
+  ```bash
+  ollama pull qwen2.5vl:7b
+  python -m categorizer.describe "exercises/AP Calculus AB"            # every .json in that folder
+  python -m categorizer.describe "exercises/AP Calculus AB/book.json"  # one book
+  ```
+  Only images used by the exercises and with no `.txt` yet are described, so you can fix a description by hand (or delete it to have it written again). New descriptions change the prompts, so those exercises are asked again on the next run.
 - If Ollama isn't running, the book is still saved, without categories.
 
 ### Exercise IDs

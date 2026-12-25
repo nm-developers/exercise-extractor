@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 from categorizer.examples import (DEFAULT_EXAMPLES, MIN_SIMILARITY, ExampleFinder, collect, exercise_text,
                                   item_example_text)
-from extractor.items import item_letters, item_text, split_explanation, split_question
+from extractor.items import checked_version, item_letters, item_text, split_explanation, split_question
+from categorizer.figures import with_figures
 from categorizer.matcher import DEFAULT_MODEL, CategorizerError, Matcher
 from categorizer.reference import DEFAULT_REFERENCE, find_course, load_courses
 
@@ -40,11 +41,18 @@ def _examples(finder: ExampleFinder | None, text: str, exclude: tuple | None = N
     return finder.prompt(finder.similar(text, exclude=exclude)) if finder else ""
 
 
-def _item(ex, letter: str, stem: str, items: dict, explanations: dict):
+def _item(ex, letter: str, stem: str, items: dict, explanations: dict, folder: Path | None = None):
     """One item of a free-response question as an exercise for the model: introduction + item, and the
     item's part of the solution."""
-    return SimpleNamespace(text=item_text(stem, items[letter]), context=ex.context, choices={},
-                           explanation=explanations.get(letter, ""))
+    return _described(SimpleNamespace(text=item_text(stem, items[letter]), context=checked_version(ex).context,
+                                      choices={}, explanation=explanations.get(letter, "")), folder)
+
+
+def _described(question, folder: Path | None):
+    """The question with each image marker as "[figure: <description>]" (figures.py)."""
+    return SimpleNamespace(context=with_figures(question.context, folder), text=with_figures(question.text, folder),
+                           choices={k: with_figures(v, folder) for k, v in question.choices.items()},
+                           explanation=with_figures(question.explanation, folder))
 
 
 def _no_examples_note(finder: ExampleFinder | None) -> str:
@@ -54,11 +62,14 @@ def _no_examples_note(finder: ExampleFinder | None) -> str:
 def categorize_book(sections, names: list[str], cache_file: Path, model: str = DEFAULT_MODEL,
                     reference: Path = DEFAULT_REFERENCE, force: bool = False,
                     examples_folder: Path | None = None, example_count: int = DEFAULT_EXAMPLES,
-                    min_similarity: float = MIN_SIMILARITY) -> str:
+                    min_similarity: float = MIN_SIMILARITY, images_folder: Path | None = None) -> str:
     """Fill in ex.unit and ex.topic for every exercise not yet checked by hand (checked exercises keep
-    the model's first answer). Free-response questions split into items (a), (b)... also get a unit and
+    the model's first answer). The model reads each exercise as checked by hand: the corrected statement
+    and explanation when they exist (extractor.items.checked_version). Free-response questions split into
+    items (a), (b)... also get a unit and
     topic per item, in ex.items (items checked by hand are not asked again). `names`: where the course is looked for (subject folder, book name).
     `examples_folder`: where to look for checked exercises to show the model as examples.
+    `images_folder`: the book's images, with their text descriptions (figures.py), if any.
     Returns a one-line summary. Raises CategorizerError if Ollama can't be used, and
     FileNotFoundError if the reference database is missing."""
     course, courses = _course(names, reference)
@@ -77,8 +88,9 @@ def categorize_book(sections, names: list[str], cache_file: Path, model: str = D
             if ex.unit_checked and ex.topic_checked:
                 skipped += 1                       # already checked by hand: nothing to predict
             else:
-                ex.unit, ex.topic = matcher.categorize(ex, use_cache=not force,
-                                                       examples=_examples(finder, exercise_text(ex)))
+                ex.unit, ex.topic = matcher.categorize(_described(checked_version(ex), images_folder),
+                                                       use_cache=not force,                # corrected text
+                                                       examples=_examples(finder, exercise_text(ex, images_folder)))
             found += bool(ex.topic)
             letters = item_letters(ex)
             if letters:                            # free response: also each item on its own
@@ -90,9 +102,10 @@ def categorize_book(sections, names: list[str], cache_file: Path, model: str = D
                     if ((ex.items_checked or {}).get(letter) or {}).get("topic_checked") and letter in predictions:
                         items_skipped += 1         # checked by hand: keep the model's first answer
                     else:
-                        unit, topic = matcher.categorize(_item(ex, letter, stem, items, explanations),
-                                                         use_cache=not force,
-                                                         examples=_examples(finder, item_example_text(ex, letter)))
+                        unit, topic = matcher.categorize(_item(ex, letter, stem, items, explanations,
+                                                               images_folder), use_cache=not force,
+                                                         examples=_examples(finder, item_example_text(
+                                                             ex, letter, images_folder)))
                         predictions[letter] = {"unit": unit, "topic": topic}
                     items_found += bool(predictions[letter].get("topic"))
                 ex.items = {letter: predictions[letter] for letter in letters}
@@ -111,8 +124,8 @@ def categorize_book(sections, names: list[str], cache_file: Path, model: str = D
 
 def evaluate_book(sections, names: list[str], book_file: str, cache_file: Path, model: str = DEFAULT_MODEL,
                   reference: Path = DEFAULT_REFERENCE, examples_folder: Path | None = None,
-                  example_count: int = DEFAULT_EXAMPLES,
-                  min_similarity: float = MIN_SIMILARITY) -> tuple[int, int, int]:
+                  example_count: int = DEFAULT_EXAMPLES, min_similarity: float = MIN_SIMILARITY,
+                  images_folder: Path | None = None) -> tuple[int, int, int]:
     """Ask the model again about every exercise (and free-response item) checked by hand, WITHOUT showing
     it its own answer as an example, and compare with the checked unit and topic. Nothing is changed.
     Returns (exercises and items evaluated, unit right, topic right)."""
@@ -134,11 +147,12 @@ def evaluate_book(sections, names: list[str], book_file: str, cache_file: Path, 
                     for letter in letters:
                         checked = (ex.items_checked or {}).get(letter) or {}
                         if is_topic(checked.get("topic_checked", "")):
-                            questions.append((_item(ex, letter, stem, items, explanations),
-                                              item_example_text(ex, letter), letter,
+                            questions.append((_item(ex, letter, stem, items, explanations, images_folder),
+                                              item_example_text(ex, letter, images_folder), letter,
                                               checked.get("unit_checked", ""), checked["topic_checked"]))
                 elif ex.unit_checked and is_topic(ex.topic_checked):
-                    questions = [(ex, exercise_text(ex), "", ex.unit_checked, ex.topic_checked)]
+                    questions = [(_described(checked_version(ex), images_folder), exercise_text(ex, images_folder),
+                                  "", ex.unit_checked, ex.topic_checked)]
                 else:
                     continue                           # not checked, or "Undefined"
                 for question, text, letter, unit_checked, topic_checked in questions:

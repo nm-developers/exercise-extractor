@@ -19,14 +19,14 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from categorizer.figures import images_folder, with_figures
 from categorizer.reference import Course, find_course
-from extractor.items import item_letters, item_text, question_text, split_question
+from extractor.items import checked_version, item_letters, item_text, question_text, split_question
 
 DEFAULT_EXAMPLES = 8          # examples shown to the model for each exercise
 MIN_SIMILARITY = 0.2          # examples less similar than this (TF-IDF cosine, 0 to 1) are not shown
 MAX_EXAMPLE_TEXT = 500        # characters of each example's exercise text
 UNDEFINED = "Undefined"       # "fits no topic" in the viewer: not usable as an example
-IMAGE_MARKER = re.compile(r"\[\[IMG:[^\]]*\]\]")
 TOKEN = re.compile(r"\\[a-zA-Z]+|[a-zA-Z]{3,}")     # words and LaTeX commands (\int, \frac, \lim...)
 STOP_WORDS = set("""the and for that this with from are was were which what when where then than
 there their these those has have had will would can could should into onto over under value values
@@ -48,20 +48,20 @@ class Example:
         return self.book, self.section, self.part, self.number, self.item
 
 
-def exercise_text(ex) -> str:
-    """Question (with context and options) as plain text. `ex` is an Exercise or a dict."""
-    get = (lambda k, d="": ex.get(k, d)) if isinstance(ex, dict) else (lambda k, d="": getattr(ex, k, d))
-    parts = [get("context"), get("text")]
-    parts += [f"({letter}) {choice}" for letter, choice in (get("choices", {}) or {}).items()]
-    return IMAGE_MARKER.sub("[figure]", " ".join(p for p in parts if p)).strip()
+def exercise_text(ex, folder: Path | None = None) -> str:
+    """Question (with context and options) as plain text, as checked by hand (the corrected statement, if
+    any). `ex` is an Exercise or a dict. `folder`: the book's images folder, for the figure descriptions."""
+    checked = checked_version(ex)
+    parts = [checked.context, checked.text]
+    parts += [f"({letter}) {choice}" for letter, choice in checked.choices.items()]
+    return with_figures(" ".join(p for p in parts if p), folder).strip()
 
 
-def item_example_text(ex, letter: str) -> str:
+def item_example_text(ex, letter: str, folder: Path | None = None) -> str:
     """One item of a free-response question as plain text: context, shared introduction and the item."""
-    get = (lambda k, d="": ex.get(k, d)) if isinstance(ex, dict) else (lambda k, d="": getattr(ex, k, d))
     stem, items = split_question(ex)
-    text = " ".join(p for p in [get("context"), item_text(stem, items.get(letter, ""))] if p)
-    return IMAGE_MARKER.sub("[figure]", text).strip()
+    text = " ".join(p for p in [checked_version(ex).context, item_text(stem, items.get(letter, ""))] if p)
+    return with_figures(text, folder).strip()
 
 
 def _number(course: Course, label: str) -> str:
@@ -81,17 +81,18 @@ def collect(folder: Path, course: Course, courses: dict) -> tuple[list[Example],
             continue
         try:
             sections = json.loads(path.read_text(encoding="utf-8"))
+            figures = images_folder(path)
             for section in sections:
                 for ex in section.get("exercises", []):
                     letters = item_letters(ex)
                     if letters:                        # free response: one example per checked item
                         checked, predicted = ex.get("items_checked") or {}, ex.get("items") or {}
                         found = [(letter, _number(course, (checked.get(letter) or {}).get("topic_checked", "")),
-                                  item_example_text(ex, letter),
+                                  item_example_text(ex, letter, figures),
                                   _number(course, (predicted.get(letter) or {}).get("topic", "")))
                                  for letter in letters]
                     else:
-                        found = [("", _number(course, ex.get("topic_checked", "")), exercise_text(ex),
+                        found = [("", _number(course, ex.get("topic_checked", "")), exercise_text(ex, figures),
                                   _number(course, ex.get("topic", "")))]
                     for letter, topic, text, guess in found:
                         if not topic or (text, topic) in seen:

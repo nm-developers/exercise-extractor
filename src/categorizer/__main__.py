@@ -12,6 +12,7 @@ Usage:
 The course (e.g. AP Calculus AB) is recognized from the folder name, or else from the book name.
 Exercises checked by hand in the viewer (in any .json under the folder) are shown to the model as
 solved examples; exercises already checked are not asked again (they keep the model's first answer).
+Figures are described in the prompt when "<book>_images/<image>.txt" exists (python -m categorizer.describe).
 The .txt file next to each .json is rewritten too. Needs Ollama running, with the model downloaded.
 """
 
@@ -21,6 +22,7 @@ from pathlib import Path
 
 from categorizer.core import (CACHE_FOLDER, CategorizerError, DEFAULT_EXAMPLES, DEFAULT_MODEL, DEFAULT_REFERENCE,
                              MIN_SIMILARITY, categorize_book, evaluate_book)
+from categorizer.figures import images_folder
 from extractor import exporter
 from extractor.exporter import load_sections
 
@@ -66,7 +68,7 @@ def main() -> None:
                 result = evaluate_book(sections, [path.parent.name, path.stem], path.name, cache_file,
                                        model=args.model, reference=args.reference,
                                        examples_folder=examples_folder, example_count=args.examples,
-                                       min_similarity=args.min_similarity)
+                                       min_similarity=args.min_similarity, images_folder=images_folder(path))
                 for i, value in enumerate(result):
                     totals[i] += value
                 print("   " + _accuracy(*result))
@@ -74,7 +76,7 @@ def main() -> None:
             summary = categorize_book(sections, [path.parent.name, path.stem], cache_file,
                                       model=args.model, reference=args.reference, force=args.force,
                                       examples_folder=examples_folder, example_count=args.examples,
-                                      min_similarity=args.min_similarity)
+                                      min_similarity=args.min_similarity, images_folder=images_folder(path))
         except (CategorizerError, FileNotFoundError) as error:
             sys.exit(f"   ❌ Categorizer stopped: {error}")
         exporter.save_json(sections, path)

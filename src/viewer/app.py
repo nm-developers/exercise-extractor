@@ -15,6 +15,7 @@ import streamlit as st
 from PIL import Image
 
 from extractor.ids import exercise_ids
+from extractor.items import item_label, split_explanation, split_question, with_item_breaks
 from extractor.models import PRACTICE_TEST_CLASS, TOPIC_CLASS
 from viewer.loader import UNCATEGORIZED, class_of, filter_exercises, find_books, frq_items, load_sections, topic_of, unit_of
 
@@ -47,6 +48,9 @@ LATEX_HINT = re.compile(r"[\\^_{}]")
 IMAGE_ANALYSIS = re.compile(r"<details>.*?</details>", re.DOTALL | re.IGNORECASE)
 
 
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def as_markdown(text: str) -> str:
     """Make extracted text safe for Markdown, keeping line breaks.
 
@@ -54,6 +58,7 @@ def as_markdown(text: str) -> str:
     any other "$" (e.g. "$5") is escaped so it is shown as a plain dollar sign.
     """
     text = IMAGE_ANALYSIS.sub("", text)      # MinerU's own descriptions of figures (not in the book)
+    text = CONTROL_CHARACTERS.sub("", text)  # e.g. "\x07" left by some PDFs (shown as a strange symbol)
     text = TEXT_AFTER_TABLE.sub("\\1\n\\2", text)   # "| 8 | 9/2 | Therefore, ..." -> the row, then the text
     parts, last = [], 0
     for m in LATEX_SPAN.finditer(text):
@@ -137,6 +142,69 @@ def show_image(image_path: Path) -> None:
             st.image(str(image_path))
     else:
         st.caption(f"(image not found: {image_path.name})")
+
+
+PAGE_SIZE = 10            # exercises per page
+
+# The exercise number in a yellow disc with a dark brown ring, and a stronger top edge on each exercise's frame,
+# so the boundary between two exercises is easy to see (no extra space). Readable in the dark and light themes.
+EXERCISE_CSS = """<style>
+.exercise-number { display: inline-flex; align-items: center; justify-content: center; min-width: 2.1em;
+    height: 2.1em; padding: 0 0.3em; box-sizing: border-box; border-radius: 1.05em;
+    background: #ffc800; color: #450d00; border: 2px solid #450d00; box-shadow: 0 0 0 3px #ffc800;
+    font-weight: 800; font-size: 1.2em; line-height: 1; vertical-align: middle; margin: 3px; }
+div[class*="st-key-exercise_"] { border-top: 3px solid rgba(160, 160, 160, 0.9) !important; }
+</style>"""
+
+
+QUESTION_TYPES = ["MCQ", "FRQ"]
+
+
+def auto_type_of(ex: dict) -> str:
+    """The automatic question type: the extractor's question_type, or from the options (files extracted
+    before the field existed). "MCQ": multiple choice; "FRQ": free response."""
+    return ex.get("question_type") or ("MCQ" if ex.get("choices") else "FRQ")
+
+
+def type_of(ex: dict) -> str:
+    """The question type shown and filtered on: the one checked by hand, else the automatic one."""
+    return ex.get("question_type_checked") or auto_type_of(ex)
+
+
+def page_buttons(page_key: str, page: int, page_count: int, where: str) -> None:
+    """◀ Previous · page n of m · Next ▶ (above and below the exercises)."""
+    def go(to: int) -> None:
+        st.session_state[page_key] = to
+    back, label, forward = st.columns([1.3, 3, 1.3])
+    back.button("◀ Previous", key=f"previous|{where}", disabled=page == 0, on_click=go, args=(page - 1,),
+                width="stretch")
+    label.markdown(f"<div style='text-align:center;padding-top:0.4rem'>Page {page + 1} of {page_count}</div>",
+                   unsafe_allow_html=True)
+    forward.button("Next ▶", key=f"next|{where}", disabled=page >= page_count - 1, on_click=go, args=(page + 1,),
+                   width="stretch")
+
+
+def scroll_to_top(nonce: str) -> None:
+    """Scroll the page to the top, with a tiny invisible piece of JavaScript. `nonce` makes it run again
+    (an identical component would not be redrawn). If Streamlit renames its page container, nothing
+    happens (no error)."""
+    st.iframe(f"""<script>// {json.dumps(nonce)}
+        const toTop = () => {{
+            const page = window.parent.document;
+            for (const box of page.querySelectorAll('[data-testid="stMain"], [data-testid="stAppViewContainer"], section.main'))
+                box.scrollTo(0, 0);
+            window.parent.scrollTo(0, 0);
+        }};
+        toTop(); setTimeout(toTop, 150); setTimeout(toTop, 500);
+    </script>""", height=1)
+
+
+def kept_images(images: list[str], original: str, shown: str) -> list[str]:
+    """The images to show with a corrected text: an image whose marker was in the original text but is
+    not in the corrected one was replaced by hand (e.g. by LaTeX), so it is left out. Images that never
+    had a marker (figures placed before the question) are kept."""
+    in_original, in_shown = set(IMAGE_MARKER.findall(original)), set(IMAGE_MARKER.findall(shown))
+    return [i for i in images if Path(i).stem in in_shown or Path(i).stem not in in_original]
 
 
 def show_with_images(text: str, images: list[str], base: Path, steps: bool = False,
@@ -260,6 +328,12 @@ def _on_class(json_path, sections, ex, widget):
     _save(json_path, sections)
 
 
+def _on_type(json_path, sections, ex, widget):
+    value = st.session_state[widget]
+    ex["question_type_checked"] = "" if value == NOT_CHECKED else value
+    _save(json_path, sections)
+
+
 def _on_accept(json_path, sections, ex, what, section_title, course=None):
     """✔: the automatic value is right — copy it into the checked field (a topic sets its unit too)."""
     if what == "unit":
@@ -268,6 +342,8 @@ def _on_accept(json_path, sections, ex, what, section_title, course=None):
         ex["topic_checked"] = ex.get("topic", "")
         unit = _unit_of_topic(course, ex["topic_checked"]) if course is not None else ""
         ex["unit_checked"] = unit or ex.get("unit", "")
+    elif what == "question_type":
+        ex["question_type_checked"] = auto_type_of(ex)
     else:
         ex["exercise_class_checked"] = class_of({"exercise_class": ex.get("exercise_class")}, section_title)
     _save(json_path, sections)
@@ -293,6 +369,23 @@ def _editing(ex: dict, key: str, kind: str) -> bool:
                                                                        not ex.get(f"{kind}_fixed"))
 
 
+def _on_statement_ok(json_path, sections, ex):
+    """✔ (end of the statement): the problem statement is right. Unit, topic, class and type are not touched;
+    a statement already marked as an error (with its correction) is left as it is."""
+    if ex.get("statement_check") not in ERRORS:
+        ex["statement_check"], ex["statement_fixed"] = "OK", {}
+        _save(json_path, sections)
+
+
+def _on_answer_ok(json_path, sections, ex):
+    """✔ (end of the answer): the answer and the explanation are right. A check already marked as an error
+    (with its correction) is left as it is."""
+    for kind in ("answer", "explanation"):
+        if ex.get(f"{kind}_check") not in ERRORS:
+            ex[f"{kind}_check"], ex[f"{kind}_fixed"] = "OK", {}
+    _save(json_path, sections)
+
+
 def _on_all_ok(json_path, sections, ex, section_title):
     """✔ All OK: the automatic unit, topic and class are right, and the statement, answer, explanation and
     figures / tables are correct."""
@@ -302,6 +395,7 @@ def _on_all_ok(json_path, sections, ex, section_title):
         if ex.get("topic"):
             ex["topic_checked"] = ex["topic"]
     ex["exercise_class_checked"] = class_of({"exercise_class": ex.get("exercise_class")}, section_title)
+    ex["question_type_checked"] = auto_type_of(ex)
     for kind in ("statement", "answer", "explanation"):
         ex[f"{kind}_check"], ex[f"{kind}_fixed"] = "OK", {}
     ex["figures_check"] = "OK"
@@ -314,8 +408,9 @@ def _button(column, label_help, key, on_click, args, disabled=False):
 
 
 def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list[dict], section_title: str) -> None:
-    """Class, unit and topic: the checked menu with its ✔ button, next to (or below) the LLM's value."""
-    column1, column2, _ = st.columns([4, 0.7, 6.7])
+    """Class, question type, unit and topic: the checked menu with its ✔ button, next to (or below) the
+    automatic value. Class (left) and question type (right) share one line."""
+    column1, column2, column3, column4, _ = st.columns([4, 0.7, 4, 0.7, 2])
     class_now = ex.get("exercise_class_checked", "")
     options = [NOT_CHECKED, PRACTICE_TEST_CLASS, TOPIC_CLASS]
     widget = f"class|{key}|{class_now}"
@@ -324,6 +419,14 @@ def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list
                       key=widget, on_change=_on_class, args=(json_path, sections, ex, widget))
     _button(column2, "The automatic class is right", f"ok_class|{key}", _on_accept,
             (json_path, sections, ex, "class", section_title))
+    type_now = ex.get("question_type_checked", "")
+    options = [NOT_CHECKED, *QUESTION_TYPES]
+    widget = f"qtype|{key}|{type_now}"
+    column3.selectbox("Question type (checked)", options, index=options.index(type_now) if type_now in options else 0,
+                      key=widget, on_change=_on_type, args=(json_path, sections, ex, widget),
+                      help=f"MCQ: multiple choice · FRQ: free response. Automatic: {auto_type_of(ex)}")
+    _button(column4, f"The automatic type ({auto_type_of(ex)}) is right", f"ok_qtype|{key}", _on_accept,
+            (json_path, sections, ex, "question_type", section_title))
 
     if frq_items(ex):
         return                                 # free response with items: unit and topic per item, below the statement
@@ -355,36 +458,80 @@ def show_check_menus(ex: dict, key: str, course, json_path: Path, sections: list
                 (json_path, sections, ex, "topic", section_title, course), disabled=not ex.get("topic"))
 
 
-def show_item_menus(ex: dict, key: str, course, items: list[str], json_path: Path, sections: list[dict]) -> None:
-    """Free-response question split into items (a), (b)...: one line per item with its Unit and Topic
-    (checked), below the statement, then the categorizer's answer for the item with a ✔ that accepts it.
-    The topic decides the unit; a unit narrows the topic list."""
+ITEM_SEPARATOR = "<hr style='margin:0.2rem 0; border:none; border-top:1px solid rgba(128,128,128,0.45)'>"
+
+
+def show_explanation(ex: dict, explanation: str, json_path: Path) -> None:
+    """The explanation (corrected, if any) with its images; for a free-response question split into items,
+    a thin line between the solutions of items A, B, C..."""
+    images = kept_images(ex.get("explanation_images", []), ex.get("explanation", ""), explanation)
+    letters = frq_items(ex)
+    parts = split_explanation({**ex, "explanation_fixed": {}, "explanation": explanation}, letters) if letters else {}
+    if len(parts) < 2:
+        show_with_images(explanation, images, json_path.parent, steps=True)
+        return
+    text = CONTROL_CHARACTERS.sub("", explanation)
+    first = min(text.find(p) for p in parts.values() if text.find(p) >= 0)
+    pieces = [text[:first]] + [parts[letter] for letter in letters if letter in parts]
+    for i, piece in enumerate(pieces):
+        if i > 1:
+            st.markdown(ITEM_SEPARATOR, unsafe_allow_html=True)
+        if piece.strip():
+            show_with_images(piece, [im for im in images if f"[[IMG:{Path(im).stem}]]" in piece],
+                             json_path.parent, steps=True, elsewhere=piece)
+    marked = set(IMAGE_MARKER.findall(text))
+    for image in images:                     # images with no marker at all: at the end, as before
+        if Path(image).stem not in marked:
+            show_image(json_path.parent / image)
+
+
+def show_frq(statement: dict, ex: dict, key: str, course, letters: list[str], json_path: Path,
+             sections: list[dict]) -> None:
+    """Free-response question split into items (edit mode): the shared introduction (stem), then each item's
+    text with its own Unit and Topic menus right below it. Uses the corrected statement if there is one."""
+    stem, texts = split_question({**ex, "statement_fixed": {}, "text": statement["text"]})
+    whole = lambda s: " ".join([s.get("context", ""), s.get("text", ""), *s.get("choices", {}).values()])
+    images = kept_images(ex.get("images", []), whole(ex), whole(statement))
+    if statement["context"]:
+        st.info(as_markdown(statement["context"]))
+    if stem.strip() or images:              # (images without a marker go here, after the introduction)
+        show_with_images(stem, images, json_path.parent, elsewhere=" ".join(texts.values()))
     units = list(dict.fromkeys(t.unit for t in course.topics.values()))
+    for letter in letters:
+        if letter not in texts:
+            continue
+        item_images = [i for i in images if f"[[IMG:{Path(i).stem}]]" in texts[letter]]
+        show_with_images(texts[letter], item_images, json_path.parent, elsewhere=texts[letter])
+        show_item_menu(ex, key, course, letter, units, json_path, sections)
+
+
+def show_item_menu(ex: dict, key: str, course, letter: str, units: list[str], json_path: Path,
+                   sections: list[dict]) -> None:
+    """One item's Unit and Topic (checked) and the categorizer's answer for it, with a ✔ that accepts
+    it. The topic decides the unit; a unit narrows the topic list."""
     checked = ex.get("items_checked") or {}
     predicted = ex.get("items") or {}
     with st.container(border=True):
-        st.markdown("<span style='color:gray'>Unit and topic of each item (checked)</span>", unsafe_allow_html=True)
-        for letter in items:
-            unit_now = (checked.get(letter) or {}).get("unit_checked", "")
-            topic_now = (checked.get(letter) or {}).get("topic_checked", "")
-            column1, column2, column3, column4 = st.columns([0.5, 4.2, 6, 0.7], vertical_alignment="center")
-            column1.markdown(f"**({letter})**")
-            options = [NOT_CHECKED, UNDEFINED, *units]
-            widget = f"item_unit|{key}|{letter}|{unit_now}"
-            column2.selectbox(f"Unit of item ({letter})", options, label_visibility="collapsed",
-                              index=options.index(unit_now) if unit_now in options else 0, key=widget,
-                              on_change=_on_item, args=(json_path, sections, ex, letter, "unit", widget, course))
-            topics = [t.label for t in course.topics.values() if not _real(unit_now) or t.unit == unit_now]
-            options = [NOT_CHECKED, UNDEFINED, *topics]
-            widget = f"item_topic|{key}|{letter}|{unit_now}|{topic_now}"
-            column3.selectbox(f"Topic of item ({letter})", options, label_visibility="collapsed",
-                              index=options.index(topic_now) if topic_now in options else 0, key=widget,
-                              on_change=_on_item, args=(json_path, sections, ex, letter, "topic", widget, course))
-            llm = (predicted.get(letter) or {}).get("topic", "")
-            column4.button("✔", key=f"ok_item|{key}|{letter}", help="The LLM's topic for this item is right",
-                           disabled=not llm, on_click=_on_item_accept, args=(json_path, sections, ex, letter, course))
-            st.markdown(f"<div style='margin:-0.6rem 0 0.3rem 2.2rem; color:gray; font-size:0.85rem'>"
-                        f"LLM: {llm or '—'}</div>", unsafe_allow_html=True)
+        unit_now = (checked.get(letter) or {}).get("unit_checked", "")
+        topic_now = (checked.get(letter) or {}).get("topic_checked", "")
+        column1, column2, column3, column4 = st.columns([0.5, 4.2, 6, 0.7], vertical_alignment="center")
+        column1.markdown(f"**{item_label(ex, letter)}**")
+        options = [NOT_CHECKED, UNDEFINED, *units]
+        widget = f"item_unit|{key}|{letter}|{unit_now}"
+        column2.selectbox(f"Unit of item ({letter})", options, label_visibility="collapsed",
+                          index=options.index(unit_now) if unit_now in options else 0, key=widget,
+                          on_change=_on_item, args=(json_path, sections, ex, letter, "unit", widget, course))
+        topics = [t.label for t in course.topics.values() if not _real(unit_now) or t.unit == unit_now]
+        options = [NOT_CHECKED, UNDEFINED, *topics]
+        widget = f"item_topic|{key}|{letter}|{unit_now}|{topic_now}"
+        column3.selectbox(f"Topic of item ({letter})", options, label_visibility="collapsed",
+                          index=options.index(topic_now) if topic_now in options else 0, key=widget,
+                          on_change=_on_item, args=(json_path, sections, ex, letter, "topic", widget, course))
+        llm = (predicted.get(letter) or {}).get("topic", "")
+        column4.button("✔", key=f"ok_item|{key}|{letter}", help="The LLM's topic for this item is right",
+                       disabled=not llm, on_click=_on_item_accept, args=(json_path, sections, ex, letter, course))
+        st.markdown(f"<div style='margin:-0.6rem 0 0 2.2rem; color:gray; font-size:0.85rem'>"
+                    f"LLM: {llm or '—'}</div>", unsafe_allow_html=True)
 
 
 def _on_detail(json_path, sections, ex, field, widget, empty):
@@ -442,16 +589,19 @@ def show_check(container, ex: dict, key: str, kind: str, label: str, json_path: 
 
 def show_statement(statement: dict, ex: dict, json_path: Path) -> None:
     """Context, question and choices (the corrected version, or the original one)."""
+    whole = lambda s: " ".join([s.get("context", ""), s.get("text", ""), *s.get("choices", {}).values()])
+    images = kept_images(ex.get("images", []), whole(ex), whole(statement))
     if statement["context"]:
         st.info(as_markdown(statement["context"]))
-    if statement["text"].strip() or ex.get("images"):
-        show_with_images(statement["text"], ex.get("images", []), json_path.parent,
-                         elsewhere=" ".join(statement["choices"].values()))
+    if statement["text"].strip() or images:
+        # (items written "A. ... B. ..." inside the text: each on its own line, for display only)
+        show_with_images(with_item_breaks({**ex, "statement_fixed": {}, "text": statement["text"]}, statement["text"]),
+                         images, json_path.parent, elsewhere=" ".join(statement["choices"].values()))
     else:
         st.markdown("_(no text — probably an image in the PDF)_")
     for letter, choice in sorted(statement["choices"].items()):      # (A), (B), (C), (D) in order
         if IMAGE_MARKER.search(choice):
-            marked_images = [i for i in ex.get("images", []) if f"[[IMG:{Path(i).stem}]]" in choice]
+            marked_images = [i for i in images if f"[[IMG:{Path(i).stem}]]" in choice]
             show_with_images(f"**({letter})** {choice}", marked_images, json_path.parent)
         else:
             st.markdown(f"**({letter})** {as_markdown(choice) or '_(image)_'}")
@@ -563,6 +713,13 @@ section_index = st.sidebar.selectbox("Section", range(len(sections)), format_fun
                                      index=min(target_section, len(sections) - 1))
 section = sections[section_index]
 
+# Another book or section: back to the top of the page (Streamlit keeps the scroll position otherwise).
+# Only then — a check or a filter changed while reading does not move the page.
+shown = (json_path.as_posix(), section_index)
+if st.session_state.get("shown_section", shown) != shown:
+    scroll_to_top(f"{shown}")
+st.session_state["shown_section"] = shown
+
 column1, column2 = st.sidebar.columns(2)
 parts = sorted({ex["part"] for ex in section["exercises"] if ex.get("part")})
 part = column1.selectbox("Part", ["All", *parts]) if parts else column1.selectbox("Part", ["All"], disabled=True)
@@ -578,12 +735,14 @@ def _ordered(names: set[str]) -> list[str]:
 unit = st.sidebar.selectbox("Unit", ["All", *_ordered({unit_of(ex) for ex in section["exercises"]})])
 topics = {topic_of(ex) for ex in section["exercises"] if unit == "All" or unit_of(ex) == unit}
 topic = st.sidebar.selectbox("Topic", ["All", *_ordered(topics)])
+question_type = st.sidebar.selectbox("Question type", ["All", "MCQ", "FRQ"],
+                                     help="MCQ: multiple choice (with options) · FRQ: free response")
 
 # Opened from the review table ("?ex=..."): only that exercise is shown. As soon as a filter on the left is
 # changed, go back to normal filtering. (Remembered in the session only: the page address is not changed,
 # so the section stays where it is; a new "Go" in the review table starts again.)
 if target_exercise:
-    filters = (json_path.as_posix(), section_index, part, exercise_class, unit, topic)
+    filters = (json_path.as_posix(), section_index, part, exercise_class, unit, topic, question_type)
     opened = st.session_state.get("target_filters")
     if not opened or opened[0] != target_exercise:            # just opened from the table
         st.session_state["target_filters"] = opened = (target_exercise, filters, False)
@@ -620,6 +779,8 @@ with tab_exercises:
                                  unit=None if unit == "All" else unit, topic=None if topic == "All" else topic,
                                  exercise_class=None if exercise_class == "All" else exercise_class,
                                  section_title=section["title"])
+    if question_type != "All":
+        exercises = [e for e in exercises if type_of(e) == question_type]
     if target_exercise and any(e.get("exercise_id") == target_exercise for e in section["exercises"]):
         exercises = [e for e in section["exercises"] if e.get("exercise_id") == target_exercise]
         info, button = st.columns([5, 1.4])
@@ -628,18 +789,41 @@ with tab_exercises:
             del st.query_params["ex"]
             st.query_params["section"] = str(section_index)
             st.rerun()
-    st.write(f"Showing **{len(exercises)}** exercise(s)")
+    # Pages of PAGE_SIZE exercises: a whole Practice Test at once (about 50 exercises with their menus and
+    # formulas) can block the browser long enough to lose its connection to Python. Another book, section
+    # or filter starts again at page 1.
+    page_key = f"page|{json_path.as_posix()}|{section_index}|{part}|{exercise_class}|{unit}|{topic}|{question_type}"
+    page_count = max(1, -(-len(exercises) // PAGE_SIZE))
+    if st.session_state.get("shown_page", (page_key,))[0] != page_key:
+        st.session_state[page_key] = 0                     # another book, section or filter: page 1
+    page = min(st.session_state.get(page_key, 0), page_count - 1)
+    first = page * PAGE_SIZE
+    on_page = exercises[first:first + PAGE_SIZE]
+    if page_count > 1:
+        st.write(f"Showing **{first + 1}–{first + len(on_page)}** of **{len(exercises)}** exercise(s)")
+        page_buttons(page_key, page, page_count, "top")
+    else:
+        st.write(f"Showing **{len(exercises)}** exercise(s)")
+    if st.session_state.get("shown_page", (page_key, page))[0] == page_key and \
+            st.session_state.get("shown_page", (page_key, page)) != (page_key, page):
+        scroll_to_top(f"{page_key}|{page}")             # another page of the same list: back to the top
+    st.session_state["shown_page"] = (page_key, page)
 
+    st.html(EXERCISE_CSS)
     current_part = None
-    for ex in exercises:
+    for ex in on_page:
         if ex.get("part") and ex["part"] != current_part:
             current_part = ex["part"]
             st.subheader(current_part)
 
-        with st.container(border=True):
-            key = f"{json_path.stem}|{section_index}|{next(i for i, e in enumerate(section['exercises']) if e is ex)}"
+        index_in_section = next(i for i, e in enumerate(section['exercises']) if e is ex)
+        with st.container(border=True, key=f"exercise_{section_index}_{index_in_section}"):   # (see EXERCISE_CSS)
+            key = f"{json_path.stem}|{section_index}|{index_in_section}"
             header, corner = st.columns([10, 1.4]) if course is not None else (st.container(), None)
-            header.markdown(f"**{ex['number']}.** &nbsp; <span style='color:gray'>page {ex['page']}</span>",
+            header.markdown(f"<span class='exercise-number'>{ex['number']}</span> &nbsp; "
+                            f"<span style='color:gray'>page {ex['page']}</span> &nbsp; "
+                            f"<span style='font-size:0.75em;padding:1px 6px;border-radius:4px;border:1px solid #bbb;"
+                            f"color:#666'>{type_of(ex)}</span>",
                             unsafe_allow_html=True)
             if course is None:                  # in edit mode, unit, topic and class are in the menus below
                 tag = f"{unit_of(ex)} · {topic_of(ex)}" if ex.get("topic") else UNCATEGORIZED
@@ -657,6 +841,7 @@ with tab_exercises:
                 checked = [f"Unit: {ex['unit_checked']}" if ex.get("unit_checked") else "",
                            f"Topic: {ex['topic_checked']}" if ex.get("topic_checked") else "",
                            f"Class: {ex['exercise_class_checked']}" if ex.get("exercise_class_checked") else "",
+                           f"Type: {ex['question_type_checked']}" if ex.get("question_type_checked") else "",
                            f"Statement: {ex['statement_check']}" if ex.get("statement_check") else "",
                            f"Answer: {ex['answer_check']}" if ex.get("answer_check") else ""]
                 if any(checked):
@@ -667,15 +852,21 @@ with tab_exercises:
                          **(ex.get("statement_fixed") or {})}
             answer = {"answer": ex.get("answer", ""), "explanation": ex.get("explanation", ""),
                       **(ex.get("answer_fixed") or {}), **(ex.get("explanation_fixed") or {})}
-            show_statement(statement, ex, json_path)
+            if course is not None and (items := frq_items(ex)):
+                show_frq(statement, ex, key, course, items, json_path, sections)    # each item with its menus
+            else:
+                show_statement(statement, ex, json_path)
             if course is not None and ex.get("statement_fixed") and \
                     st.toggle("📄 Show the original statement (as extracted)", key=f"original|statement|{key}"):
                 with st.container(border=True):
                     show_statement({"context": ex.get("context", ""), "text": ex["text"],
                                     "choices": ex.get("choices", {})}, ex, json_path)
-            if course is not None and (items := frq_items(ex)):
-                show_item_menus(ex, key, course, items, json_path, sections)
             if course is not None:
+                # ✔ at the end of the statement: the statement only (not unit, topic, class or type)
+                _, corner = st.columns([10, 1.4])
+                corner.button("✔", key=f"ok_statement|{key}", help="The problem statement is right",
+                              on_click=_on_statement_ok, args=(json_path, sections, ex), width="stretch",
+                              disabled=ex.get("statement_check") in ERRORS)
                 # Edit mode: the answer box is always there, with each check right above what it checks.
                 with st.expander("Show answer"):
                     show_check(st.columns([4, 7.4])[0], ex, key, "answer", "Answer", json_path, sections)
@@ -690,20 +881,26 @@ with tab_exercises:
                     if _editing(ex, key, "explanation"):
                         show_explanation_editor(ex, key, json_path, sections)
                     if answer["explanation"]:
-                        show_with_images(answer["explanation"], ex.get("explanation_images", []),
-                                         json_path.parent, steps=True)
+                        show_explanation(ex, answer["explanation"], json_path)
                     if ex.get("explanation_fixed") and st.toggle("📄 Show the original explanation (as extracted)",
                                                                  key=f"original|explanation|{key}"):
                         with st.container(border=True):
                             show_with_images(ex.get("explanation", ""), ex.get("explanation_images", []),
                                              json_path.parent, steps=True)
+                    # ✔ at the end: after reading the answer and explanation, mark them right without scrolling up
+                    _, corner = st.columns([10, 1.4])
+                    corner.button("✔", key=f"ok_answer|{key}", help="The answer and the explanation are right",
+                                  on_click=_on_answer_ok, args=(json_path, sections, ex), width="stretch",
+                                  disabled=ex.get("answer_check") in ERRORS and ex.get("explanation_check") in ERRORS)
                 show_review_details(ex, key, json_path, sections)
             elif answer["answer"] or answer["explanation"]:
                 with st.expander("Show answer"):
                     if answer["answer"]:
                         st.success(f"Answer: ({answer['answer']})")
-                    show_with_images(answer["explanation"], ex.get("explanation_images", []), json_path.parent,
-                                     steps=True)
+                    show_explanation(ex, answer["explanation"], json_path)
+
+    if page_count > 1:
+        page_buttons(page_key, page, page_count, "bottom")
 
     # --- Raw JSON (useful for debugging the extractor) -----------------------------
     with st.expander("Show raw JSON for this section"):

@@ -12,9 +12,14 @@ Usage:
     python -m extractor raw_data --epub-formulas   # EPUBs: turn inline formula images into text
     python -m extractor raw_data --categorize    # add the AP unit and topic of each exercise (Ollama)
     python -m extractor raw_data --format standard  # force a book format (default: auto, see formats.py)
+    python -m extractor raw_data --refresh       # replace the existing results with this extraction
+
+If a book's results already exist in the output folder, they are kept as they are: only what they lack
+is added (new fields like "question_type", empty fields filled, new exercises). --refresh replaces the
+extracted fields with this run's extraction instead (hand checks from the viewer are still kept).
 
 Every run ALSO saves a copy of all results in RAW_COPY_DIR ("exercises/raw_exercises"),
-whatever output folder is chosen.
+whatever output folder is chosen (always this run's extraction).
 """
 
 import argparse
@@ -35,8 +40,10 @@ RAW_COPY_DIR = Path("exercises") / "raw_exercises"
 
 def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False, use_formulas: bool = False,
                  categorize_model: str | None = None, mineru: str | None = None,
-                 mineru_tier: str = "standard", example_count: int = 8, book_format: str | None = None) -> bool:
-    """mineru: None, "scanned" (--pdf-mineru) or "all" (--pdf-mineru-all). book_format: --format."""
+                 mineru_tier: str = "standard", example_count: int = 8, book_format: str | None = None,
+                 refresh: bool = False) -> bool:
+    """mineru: None, "scanned" (--pdf-mineru) or "all" (--pdf-mineru-all). book_format: --format.
+    refresh: --refresh (replace existing results instead of only adding what they lack)."""
     """Extract one book. Returns True if results were saved, False if it was skipped.
     categorize_model: if given, categorize the exercises with this Ollama model (--categorize)."""
     with ExitStack() as stack:
@@ -47,14 +54,17 @@ def process_book(book_path: Path, out_dirs: list[Path], use_ocr: bool = False, u
             temp_epub, stats = stack.enter_context(formulas.epub_with_formulas(book_path, spoken_alt=spoken))
             print(f"   {stats.summary()}")
             return _process(book_path, out_dirs, use_ocr, source=temp_epub, announce=False,
-                            categorize_model=categorize_model, example_count=example_count, book_format=book_format)
+                            categorize_model=categorize_model, example_count=example_count, book_format=book_format,
+                            refresh=refresh)
         return _process(book_path, out_dirs, use_ocr, categorize_model=categorize_model, mineru=mineru,
-                        mineru_tier=mineru_tier, example_count=example_count, book_format=book_format)
+                        mineru_tier=mineru_tier, example_count=example_count, book_format=book_format,
+                        refresh=refresh)
 
 
 def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path | None = None,
              announce: bool = True, categorize_model: str | None = None, mineru: str | None = None,
-             mineru_tier: str = "standard", example_count: int = 8, book_format: str | None = None) -> bool:
+             mineru_tier: str = "standard", example_count: int = 8, book_format: str | None = None,
+             refresh: bool = False) -> bool:
     """`book_path` names the book; `source` is the file actually read (a temporary EPUB with formulas)."""
     if announce:
         print(f"\n📘 {book_path.name}")
@@ -122,9 +132,20 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
 
     # Card layout: the question pages are read from the PDF's text; their formulas that can't be rebuilt with
     # confidence go to MinerU's math OCR (formula_ids). The answer pages (ordinary text full of formulas)
-    # are read by MinerU — from its cache when there is one.
+    # are read by MinerU — from its cache when there is one. So is the wording of the questions, when it
+    # agrees with the PDF (card_statements.py).
     formula_ids: set[str] = set()
+    formula_characters: dict[str, str] = {}
     answer_reader = None
+    statement_reader = None
+    if digital_cards:
+        from extractor.mineru_reader import MineruBook
+        statement_reader = MineruBook(book_path, mineru_tier, book_format.mineru_parse_mode)
+        try:
+            statement_reader.load([(s.start_page, s.end_page) for s in sections])
+        except RuntimeError as error:                # MinerU not installed and the pages not cached
+            print(f"   ⚠ Questions read from the PDF's text only, without MinerU ({error})")
+            statement_reader = None
     if digital_cards and answer_sections:
         from extractor.mineru_reader import MineruBook
         answer_reader = MineruBook(book_path, mineru_tier, book_format.mineru_parse_mode)
@@ -139,7 +160,7 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
             return answer_reader.read_pages(section.start_page, section.end_page, images, id_prefix)
         if digital_cards:
             return digital_reader.read_pages(source, section.start_page, section.end_page, images, id_prefix,
-                                             formulas=formula_ids)
+                                             formulas=formula_ids, formula_characters=formula_characters)
         if mineru_book:
             return mineru_book.read_pages(section.start_page, section.end_page, images, id_prefix)
         # Small limits, so option images and formula lines that stayed images are kept too.
@@ -153,6 +174,8 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
         section.exercises = parser.parse_section(pdf_reader.from_title(pages, section.title),
                                                  shared_context=book_format.shared_context)
         print(f"   {section.title:<40} pages {section.start_page:>3}–{section.end_page:<3} → {len(section.exercises)} exercises")
+    if statement_reader:
+        _statements_from_mineru(sections, statement_reader, formula_characters)
 
     # Answers: read every solutions section and attach the answers to the exercises.
     all_answers: answers.Answers = {}
@@ -180,16 +203,38 @@ def _process(book_path: Path, out_dirs: list[Path], use_ocr: bool, source: Path 
     if categorize_model:
         _categorize(sections, book_path, name, out_dirs[0], categorize_model, example_count)
 
+    # The chosen output folder keeps existing results (only what they lack is added) unless --refresh;
+    # the raw copy folder always gets this run's extraction.
+    keep = lambda out_dir: not refresh and out_dir.resolve() != RAW_COPY_DIR.resolve()
     for out_dir in out_dirs:
-        exporter.save_images(sections, images, out_dir, name)
+        exporter.save_images(sections, images, out_dir, name, overwrite=not keep(out_dir))
     exporter.image_paths(sections, name)
     for out_dir in out_dirs:
-        exporter.save_json(sections, out_dir / f"{name}.json")
-        exporter.save_txt(sections, out_dir / f"{name}.txt")
+        json_path = out_dir / f"{name}.json"
+        summary = exporter.save_json(sections, json_path, merge=keep(out_dir))
+        exporter.save_txt(exporter.load_sections(json_path), out_dir / f"{name}.txt")
+        if keep(out_dir) and summary != "saved":
+            print(f"   🔒 {out_dir}: {summary}")
     total = sum(len(s.exercises) for s in sections)
     with_images = sum(1 for s in sections for ex in s.exercises if ex.images or ex.explanation_images)
     print(f"   ✅ {total} exercises saved ({matched} with answers, {with_images} with images)")
     return True
+
+
+def _statements_from_mineru(sections, reader, formula_characters: dict[str, str]) -> None:
+    """The questions' wording as MinerU reads it, where it agrees with the PDF's text (card_statements.py)."""
+    from extractor import card_statements
+    total, full, left = 0, 0, []
+    for section in sections:
+        pages = {n: text.splitlines() for n, text in reader.read_pages(section.start_page, section.end_page, {})}
+        report = card_statements.improve(section.exercises, pages, formula_characters)
+        for k, problems in report.items():
+            total, full = total + 1, full + (not problems)
+            if problems:
+                left.append(f"{section.title}, {section.exercises[k].number} (page {section.exercises[k].page})")
+    print(f"   📝 Questions: {full} of {total} written as MinerU reads them")
+    if left:
+        print(f"      from the PDF's text, all or in part (worth a look): {'; '.join(left)}")
 
 
 def _formulas_from_images(sections, images: dict[str, bytes], formula_ids: set[str], book_path: Path,
@@ -263,7 +308,8 @@ def _categorize(sections, book_path: Path, name: str, out_dir: Path, model: str,
     try:
         print("   " + categorize_book(sections, [book_path.parent.name, name],
                                       out_dir / CACHE_FOLDER / f"{name}.json", model=model,
-                                      examples_folder=out_dir, example_count=example_count))
+                                      examples_folder=out_dir, example_count=example_count,
+                                      images_folder=out_dir / f"{name}_images"))
     except (CategorizerError, FileNotFoundError, ImportError) as error:
         print(f"   ⚠ Not categorized: {error}")
 
@@ -318,6 +364,10 @@ def main() -> None:
     arg_parser.add_argument("--examples", type=int, default=8, metavar="N",
                             help="--categorize: number of checked exercises shown to the model as examples "
                                  "for each exercise (default: 8; 0 = none)")
+    arg_parser.add_argument("--refresh", action="store_true",
+                            help="If the book's results already exist in the output folder, replace the extracted "
+                                 "fields with this run's extraction (hand checks from the viewer are kept). Without "
+                                 "it, existing results are kept and only what they lack is added.")
     arg_parser.add_argument("--format", choices=["auto", *formats.FORMATS], default="auto",
                             help="Book format (page layout rules, see src/extractor/formats.py). Default: auto = the "
                                  "\"Format\" column of raw_data/AP_Reference_Database.xlsx, else recognized from the pages, "
@@ -368,7 +418,7 @@ def main() -> None:
             if not process_book(book, out_dirs, use_ocr=args.ocr, use_formulas=args.epub_formulas,
                                 categorize_model=args.model if args.categorize else None,
                                 mineru=mineru, mineru_tier=args.mineru_tier, example_count=args.examples,
-                                book_format=args.format):
+                                book_format=args.format, refresh=args.refresh):
                 nothing_found.append(book)
         except KeyboardInterrupt:
             raise

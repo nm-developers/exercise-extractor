@@ -5,33 +5,100 @@ from dataclasses import asdict
 from pathlib import Path
 
 from extractor.ids import exercise_ids
-from extractor.models import Exercise, Section, exercise_class_of
+from extractor.items import extracted_items
+from extractor.models import Exercise, Section, exercise_class_of, question_type_of
 
 
 # Everything set by hand in the viewer (--edit): kept when the extractor or the categorizer rewrites the file.
-CHECKED_FIELDS = ("unit_checked", "topic_checked", "exercise_class_checked",
+CHECKED_FIELDS = ("unit_checked", "topic_checked", "exercise_class_checked", "question_type_checked",
                   "statement_check", "statement_fixed", "answer_check", "answer_fixed",
                   "explanation_check", "explanation_fixed", "figures_check", "defect", "severity", "category_exception",
                   "review_notes", "items_checked")
 
 
-def save_json(sections: list[Section], path: Path) -> None:
-    """Write the results. If the file already exists, everything set by hand in the viewer (CHECKED_FIELDS:
-    checked unit, topic and class, statement and answer checks and corrections) is kept: copied into the
-    new results (matched by section, part and exercise number), so re-running the extractor or the
-    categorizer never loses it. Each exercise also gets its class (Practice Test / Topic Exercise) from
-    its section title, and its ID ("TPR22-01-IA05", see ids.py). (Save the .json before the .txt, so the
-    .txt shows them too.)"""
-    _keep_checked(sections, path)
+def save_json(sections: list[Section], path: Path, merge: bool = False) -> str:
+    """Write the results. Each exercise gets its class (Practice Test / Topic Exercise) from its section
+    title, its question type (MCQ / FRQ), its ID ("TPR22-01-IA05", see ids.py) and, for a free-response
+    question split into items, its "stem", "item_texts" and "item_explanations" (see items.py).
+
+    If the file already exists:
+    - merge=True (the extractor's default): the existing file is kept as it is, and only what it lacks is
+      added: fields it doesn't have or that are empty (a new field like "question_type", an answer found
+      now...), and exercises or sections it doesn't have. Nothing in it is changed or removed.
+    - merge=False (extractor --refresh, the categorizer): the new results replace it, but everything set by
+      hand in the viewer (CHECKED_FIELDS) is copied into them (matched by section, part and number).
+    Returns a one-line summary of what was done. (Save the .json before the .txt.)"""
+    existing = _read(path) if merge else None
+    if existing is None:
+        _keep_checked(sections, path)
     for section, ids in zip(sections, exercise_ids(path.stem, sections)):
         for ex, exercise_id in zip(section.exercises, ids):
             ex.exercise_class = ex.exercise_class or exercise_class_of(section.title)  # Practice Test / Topic
+            ex.question_type = question_type_of(ex)                                   # MCQ / FRQ
+            ex.stem, ex.item_texts, ex.item_explanations = extracted_items(ex)        # FRQ items A, B...
             ex.exercise_id = exercise_id                                              # "TPR22-01-IA05"
             ex.choices = dict(sorted(ex.choices.items()))   # (A), (B), (C), (D), even if read column by column
     data = [asdict(s) for s in sections]
     for section in data:                             # the ID first in each exercise, for easy reading
         section["exercises"] = [{"exercise_id": e.pop("exercise_id"), **e} for e in section["exercises"]]
+    summary = "saved"
+    if existing is not None:
+        data, summary = _merge(existing, data)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
+
+# Lists of images go with their text: filled only when the text is filled in the same merge (an image list
+# without the text's [[IMG:...]] markers would show the images out of place).
+IMAGES_OF = {"images": "text", "explanation_images": "explanation"}
+
+
+def _read(path: Path) -> list | None:
+    """The existing results file, or None (missing or not a results file)."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) and all(isinstance(s, dict) and "exercises" in s for s in data) else None
+    except (ValueError, OSError):
+        return None
+
+
+def _empty(value) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _merge(old: list[dict], new: list[dict]) -> tuple[list[dict], str]:
+    """The old results with what they lack taken from the new ones (see save_json). Exercises are matched
+    by section title, part and number."""
+    fields = exercises = 0
+    sections = {s.get("title"): s for s in old}
+    for new_section in new:
+        old_section = sections.get(new_section["title"])
+        if old_section is None:                          # a section the old file doesn't have
+            old.append(new_section)
+            exercises += len(new_section["exercises"])
+            continue
+        by_key = {(e.get("part"), e.get("number")): e for e in old_section["exercises"]}
+        for new_ex in new_section["exercises"]:
+            old_ex = by_key.get((new_ex.get("part"), new_ex.get("number")))
+            if old_ex is None:                           # an exercise the old file doesn't have
+                old_section["exercises"].append(new_ex)
+                exercises += 1
+                continue
+            filled = set()
+            for key, value in new_ex.items():
+                if key in IMAGES_OF or _empty(value) or not _empty(old_ex.get(key)):
+                    continue
+                old_ex[key] = value
+                filled.add(key)
+            for key, text in IMAGES_OF.items():          # images only together with their text
+                if text in filled and _empty(old_ex.get(key)) and not _empty(new_ex.get(key)):
+                    old_ex[key] = new_ex[key]
+                    filled.add(key)
+            fields += len(filled)
+    return old, (f"existing file kept; added {fields} missing field(s)"
+                 + (f" and {exercises} new exercise(s)" if exercises else "") + " (--refresh replaces the extraction)")
 
 
 def load_sections(path: Path) -> list[Section]:
@@ -77,15 +144,19 @@ def _keep_checked(sections: list[Section], path: Path, with_prediction: bool = F
                             ex.items[letter] = old
 
 
-def save_images(sections: list[Section], images: dict[str, bytes], out_dir: Path, name: str) -> None:
-    """Save the images used by the exercises as PNG files in "<out_dir>/<name>_images/"."""
+def save_images(sections: list[Section], images: dict[str, bytes], out_dir: Path, name: str,
+                overwrite: bool = True) -> None:
+    """Save the images used by the exercises as PNG files in "<out_dir>/<name>_images/".
+    overwrite=False (when the existing results are kept): images already there are not replaced."""
     used = {image_id for s in sections for ex in s.exercises for image_id in ex.images + ex.explanation_images}
     if not used:
         return
     folder = out_dir / f"{name}_images"
     folder.mkdir(parents=True, exist_ok=True)
     for image_id in used:
-        (folder / f"{image_id}.png").write_bytes(images[image_id])
+        file = folder / f"{image_id}.png"
+        if overwrite or not file.exists():
+            file.write_bytes(images[image_id])
 
 
 def image_paths(sections: list[Section], name: str) -> None:
@@ -119,6 +190,9 @@ def save_txt(sections: list[Section], path: Path) -> None:
             if ex.exercise_class:
                 lines.append(f"   [{ex.exercise_class}" + (f" | checked: {ex.exercise_class_checked}]"
                                                          if ex.exercise_class_checked else "]"))
+            if ex.question_type:
+                lines.append(f"   [{ex.question_type}" + (f" | checked: {ex.question_type_checked}]"
+                                                        if ex.question_type_checked else "]"))
             if ex.statement_check or ex.answer_check:
                 lines.append(f"   [statement: {ex.statement_check or '-'} | answer: {ex.answer_check or '-'}]")
             details = [d for d in (ex.defect, ex.severity, ex.category_exception) if d]
